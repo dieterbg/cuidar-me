@@ -1,1 +1,7 @@
-{}
+{
+  "git": {
+    "deploymentEnabled": {
+      "codex/implantacao-jornada-whatsapp": false
+    }
+  }
+}
