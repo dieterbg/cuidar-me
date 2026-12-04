@@ -39,8 +39,8 @@ export async function addHealthMetricRecord(
         .insert(metric);
 
     if (error) {
-        console.error('Error adding health metric:', error);
-        return { success: false, error: error.message };
+        console.error('Health metric persistence failed');
+        return { success: false, error: 'Nao foi possivel registrar a metrica' };
     }
 
     return { success: true };

@@ -1,37 +1,7 @@
-'use server';
-
+// Internal generator: authorization belongs to actions/clinical-summary.ts, not this module.
 import { ai } from '@/ai/genkit';
 import { z } from 'zod';
-
-const GenerateClinicalSummaryInputSchema = z.object({
-  patientName: z.string(),
-  plan: z.string(),
-  protocolName: z.string().optional(),
-  protocolDay: z.number().optional(),
-  level: z.string().optional(),
-  totalPoints: z.number().optional(),
-  metrics: z.array(
-    z.object({
-      date: z.string(),
-      weight: z.number().nullable().optional(),
-      mealCheckin: z.string().nullable().optional(),
-    })
-  ),
-  recentMessages: z.array(
-    z.object({
-      sender: z.string(),
-      text: z.string(),
-      timestamp: z.string().optional(),
-    })
-  ),
-  attentionRequests: z.array(
-    z.object({
-      reason: z.string(),
-      aiSummary: z.string(),
-      createdAt: z.string().optional(),
-    })
-  ),
-});
+import { ClinicalSummaryInputSchema, parseClinicalSummaryInput } from '@/lib/clinical-ai-input';
 
 const GenerateClinicalSummaryOutputSchema = z.object({
   summary: z.string().describe('O resumo clínico formatado em Markdown.'),
@@ -40,7 +10,7 @@ const GenerateClinicalSummaryOutputSchema = z.object({
 const generateClinicalSummaryFlow = ai.defineFlow(
   {
     name: 'generateClinicalSummaryFlow',
-    inputSchema: GenerateClinicalSummaryInputSchema,
+    inputSchema: ClinicalSummaryInputSchema,
     outputSchema: GenerateClinicalSummaryOutputSchema,
   },
   async (input) => {
@@ -99,7 +69,7 @@ Seja direto, empático e extremamente profissional. Mantenha o formato limpo, us
 );
 
 export async function generateClinicalSummary(
-  input: z.infer<typeof GenerateClinicalSummaryInputSchema>
+  input: z.infer<typeof ClinicalSummaryInputSchema>
 ): Promise<z.infer<typeof GenerateClinicalSummaryOutputSchema>> {
-  return generateClinicalSummaryFlow(input);
+  return generateClinicalSummaryFlow(parseClinicalSummaryInput(input));
 }

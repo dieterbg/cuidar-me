@@ -34,6 +34,9 @@ import { GET as queueGET } from '@/app/api/cron/process-message-queue/route';
 import { GET as protocolGET } from '@/app/api/cron/schedule-protocol-messages/route';
 import { GET as dailyGET } from '@/app/api/cron/send-daily-checkins/route';
 import { GET as freemiumGET } from '@/app/api/cron/send-freemium-tips/route';
+import { GET as unifiedGET } from '@/app/api/cron/unified/route';
+import { sendFreemiumTips } from '@/cron/send-freemium-tips';
+vi.mock('@/lib/supabase-server-utils', () => ({ createServiceRoleClient: () => ({}) }));
 
 // --- Mock do Environment ---
 const CRON_SECRET = 'test-secret';
@@ -88,6 +91,18 @@ describe('API Routes: Cron Jobs', () => {
         });
     });
 
+    describe('unified', () => {
+        it.each([true, false])('reflects the actual queue outcome: %s', async success => {
+            vi.mocked(processMessageQueue).mockResolvedValue({ success, processed: 0, failed: success ? 0 : 1 });
+            vi.mocked(scheduleProtocolMessages).mockResolvedValue({ success: true, messagesScheduled: 0, protocolsCompleted: 0 });
+        vi.mocked(sendFreemiumTips).mockResolvedValue({ success: true, processed: 0, scheduled: 0, tips: 0, invites: 0, error: null });
+            const res = await unifiedGET(createReq(`Bearer ${CRON_SECRET}`));
+            expect(res.status).toBe(success ? 200 : 503);
+            expect((await res.json()).success).toBe(success);
+            expect(vi.mocked(sendFreemiumTips).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(processMessageQueue).mock.invocationCallOrder[0]);
+        });
+    });
+
     describe('schedule-protocol-messages', () => {
         it('rejeita execução se CRON_SECRET estiver ausente', async () => {
             delete process.env.CRON_SECRET;
@@ -131,6 +146,12 @@ describe('API Routes: Cron Jobs', () => {
     });
 
     describe('send-freemium-tips', () => {
+        it('reports enqueue failure instead of returning a misleading HTTP 200', async () => {
+            vi.mocked(sendFreemiumTips).mockResolvedValue({ success: false, processed: 0, scheduled: 0, tips: 0, invites: 0, failed: 1, error: 'queue unavailable' });
+            const res = await freemiumGET(createReq(`Bearer ${CRON_SECRET}`));
+            expect(res.status).toBe(503);
+            expect((await res.json()).success).toBe(false);
+        });
         it('rejeita execução se CRON_SECRET estiver ausente', async () => {
             delete process.env.CRON_SECRET;
             const req = createReq();

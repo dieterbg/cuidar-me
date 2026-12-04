@@ -69,6 +69,7 @@ export async function startDailyCheckin(
         const { sid, variables } = getCheckinStepTemplate('hydration', patientName);
 
         const sent = await sendWhatsappMessage(whatsappNumber, message, {
+            purpose: 'proactive',
             contentSid: sid,
             contentVariables: variables
         });

@@ -1,5 +1,5 @@
 
-'use server';
+// Internal generator: callers must use the authorized action in actions/lab-results.ts.
 
 /**
  * @fileOverview Gemini Vision flow para extrair dados de exames laboratoriais
@@ -7,67 +7,17 @@
 
 import { ai } from '@/ai/genkit';
 import { z } from 'zod';
+import { LabExtractionInputSchema, parseLabExtractionInput } from '@/lib/clinical-ai-input';
 
-// Schema de entrada
-const ExtractLabResultsInputSchema = z.object({
-    imageBase64: z.string().describe('Imagem do exame em base64'),
-    patientId: z.string().describe('ID do paciente'),
-    patientComorbidities: z.array(z.string()).optional().describe('Comorbidades do paciente'),
-});
+import { ExtractLabResultsOutputSchema, parseLabExtractionOutput } from '@/lib/lab-results-safety';
 
-// Schema de saída
-const ExtractLabResultsOutputSchema = z.object({
-    success: z.boolean(),
-    extractedData: z.object({
-        // Glicemia
-        glucoseFasting: z.number().optional().describe('Glicemia de jejum (mg/dL)'),
-        hba1c: z.number().optional().describe('Hemoglobina glicada (%)'),
-
-        // Lipídios
-        totalCholesterol: z.number().optional().describe('Colesterol total (mg/dL)'),
-        ldl: z.number().optional().describe('LDL colesterol (mg/dL)'),
-        hdl: z.number().optional().describe('HDL colesterol (mg/dL)'),
-        triglycerides: z.number().optional().describe('Triglicerídeos (mg/dL)'),
-
-        // Função renal
-        creatinine: z.number().optional().describe('Creatinina (mg/dL)'),
-        urea: z.number().optional().describe('Ureia (mg/dL)'),
-
-        // Função hepática
-        alt: z.number().optional().describe('ALT/TGP (U/L)'),
-        ast: z.number().optional().describe('AST/TGO (U/L)'),
-
-        // Tireoide
-        tsh: z.number().optional().describe('TSH (μUI/mL)'),
-        t4: z.number().optional().describe('T4 livre (ng/dL)'),
-
-        // Outros
-        vitaminD: z.number().optional().describe('Vitamina D (ng/mL)'),
-        vitaminB12: z.number().optional().describe('Vitamina B12 (pg/mL)'),
-
-        // Metadados
-        examDate: z.string().optional().describe('Data do exame'),
-        laboratory: z.string().optional().describe('Laboratório'),
-    }).optional(),
-
-    alerts: z.array(z.object({
-        type: z.enum(['critical', 'warning', 'info']),
-        parameter: z.string(),
-        value: z.number(),
-        referenceRange: z.string(),
-        message: z.string(),
-    })).optional(),
-
-    error: z.string().optional(),
-});
-
-export type ExtractLabResultsInput = z.infer<typeof ExtractLabResultsInputSchema>;
+export type ExtractLabResultsInput = z.infer<typeof LabExtractionInputSchema>;
 export type ExtractLabResultsOutput = z.infer<typeof ExtractLabResultsOutputSchema>;
 
 // Prompt para Gemini Vision
 const extractLabResultsPrompt = ai.definePrompt({
     name: 'extractLabResultsPrompt',
-    input: { schema: ExtractLabResultsInputSchema },
+    input: { schema: LabExtractionInputSchema },
     output: { schema: ExtractLabResultsOutputSchema },
     config: {
         temperature: 0.1, // Baixa temperatura para precisão
@@ -141,7 +91,7 @@ Imagem do exame em base64: {{imageBase64}}
 const extractLabResultsFlow = ai.defineFlow(
     {
         name: 'extractLabResultsFlow',
-        inputSchema: ExtractLabResultsInputSchema,
+        inputSchema: LabExtractionInputSchema,
         outputSchema: ExtractLabResultsOutputSchema,
     },
     async (input) => {
@@ -151,15 +101,17 @@ const extractLabResultsFlow = ai.defineFlow(
             // Invocar prompt com Gemini Vision
             const { output } = await extractLabResultsPrompt(input);
 
-            console.log('[extractLabResultsFlow] Extraction complete:', output?.success);
-
-            return output!;
-        } catch (error: any) {
-            console.error('[extractLabResultsFlow] Error:', error);
+            const parsed = parseLabExtractionOutput(output);
+            if (!parsed) throw new Error('Invalid lab extraction');
+            console.log('[extractLabResultsFlow] Extraction complete:', parsed.success);
+            return parsed;
+        } catch {
+            // Provider exceptions may contain the image or clinical data; do not expose them.
+            console.error('[extractLabResultsFlow] Extraction unavailable');
 
             return {
                 success: false,
-                error: `Erro ao processar imagem: ${error.message}`,
+                error: 'Erro ao processar imagem. Tente novamente mais tarde.',
             };
         }
     }
@@ -171,7 +123,7 @@ const extractLabResultsFlow = ai.defineFlow(
 export async function extractLabResults(
     input: ExtractLabResultsInput
 ): Promise<ExtractLabResultsOutput> {
-    return extractLabResultsFlow(input);
+    return extractLabResultsFlow(parseLabExtractionInput(input));
 }
 
 /**
@@ -182,7 +134,8 @@ export async function getAlertPriority(
     parameter: string,
     patientComorbidities?: string[]
 ): Promise<number> {
-    // Prioridade base por tipo
+    // The existing database view and attention panel sort DESC: 3 is highest.
+    // Do not confuse this clinical ordering with subscription-plan priority.
     let priority = alertType === 'critical' ? 3 : alertType === 'warning' ? 2 : 1;
 
     // Aumentar prioridade se paciente tem comorbidade relacionada

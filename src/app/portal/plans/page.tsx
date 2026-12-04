@@ -1,6 +1,8 @@
 
 "use client";
 
+import { useEffect, useState } from 'react';
+import { getClinicWhatsAppLink } from '@/lib/clinic-contact';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Check, Star, Shield, Bot, MessageCircle, ClipboardCheck, AreaChart, Users, Video, ShieldAlert, BadgeInfo } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -16,6 +18,15 @@ const PlanFeature = ({ children, included = true }: { children: React.ReactNode;
 );
 
 export default function PatientPlansPage() {
+  const [sementeInvite, setSementeInvite] = useState(false);
+  useEffect(() => {
+    setSementeInvite(new URLSearchParams(window.location.search).get('origem') === 'semente');
+  }, []);
+
+  const premiumMessage = 'Olá! Gostaria de conhecer o plano Premium do Cuidar.me.' + (sementeInvite ? ' Vim pelo convite do Semente.' : '');
+  const premiumContact = getClinicWhatsAppLink(premiumMessage);
+  const conciergeContact = getClinicWhatsAppLink('Olá! Gostaria de conhecer o plano Concierge do Cuidar.me.');
+
   return (
     <div className="flex-1 p-4 sm:p-6 lg:p-8 bg-background">
       <div className="max-w-6xl mx-auto">
@@ -33,7 +44,7 @@ export default function PatientPlansPage() {
           <Card className="flex flex-col">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-2xl">
-                <Shield /> Freemium
+                <Shield /> Semente
               </CardTitle>
               <CardDescription>Seu plano atual. O ponto de partida para sua jornada.</CardDescription>
             </CardHeader>
@@ -43,7 +54,7 @@ export default function PatientPlansPage() {
                 <PlanFeature>Acesso ao Portal do Paciente</PlanFeature>
                 <PlanFeature>Acesso à Comunidade de Apoio</PlanFeature>
                 <PlanFeature>Acesso a vídeos educativos selecionados</PlanFeature>
-                <PlanFeature included={false}>Assistente de IA via WhatsApp</PlanFeature>
+                <PlanFeature>Até três interações gratuitas por semana no WhatsApp</PlanFeature>
                 <PlanFeature included={false}>Protocolos de acompanhamento</PlanFeature>
                 <PlanFeature included={false}>Análise de Risco por IA</PlanFeature>
               </ul>
@@ -63,15 +74,15 @@ export default function PatientPlansPage() {
             </CardHeader>
             <CardContent className="flex-grow">
                <p className="text-3xl font-bold mb-6">R$ 197<span className="text-sm font-normal text-muted-foreground">/mês</span></p>
-               <p className="text-sm font-semibold mb-2">Tudo do Freemium, mais:</p>
+               <p className="text-sm font-semibold mb-2">Tudo do Semente, mais:</p>
                <ul className="space-y-4 text-sm">
                 <PlanFeature>
                     <Bot className="h-4 w-4 inline-block mr-1 text-primary"/>
-                    **Assistente de IA 24/7** via WhatsApp para dúvidas.
+                    Assistente de IA pelo WhatsApp para dúvidas.
                 </PlanFeature>
                  <PlanFeature>
                     <ClipboardCheck className="h-4 w-4 inline-block mr-1 text-primary"/>
-                   **Protocolos de Acompanhamento** para te guiar.
+                   Check-ins e resumo do progresso quando seu protocolo semanal estiver ativo.
                 </PlanFeature>
                  <PlanFeature>
                     <AreaChart className="h-4 w-4 inline-block mr-1 text-primary"/>
@@ -84,15 +95,20 @@ export default function PatientPlansPage() {
               </ul>
             </CardContent>
              <CardFooter className="flex-col items-start gap-2">
-                <Button className="w-full" disabled>Upgrade via WhatsApp</Button>
-                <p className="text-xs text-muted-foreground text-center w-full">Para fazer o upgrade, fale com nossa equipe.</p>
+                {premiumContact ? (
+                  <Button className="w-full" asChild>
+                    <a href={premiumContact} target="_blank" rel="noopener noreferrer">Falar com a clínica sobre o Premium</a>
+                  </Button>
+                ) : (
+                  <p className="text-sm text-muted-foreground">Para conhecer o Premium, fale com a equipe da sua clínica.</p>
+                )}
              </CardFooter>
           </Card>
 
           <Card className="flex flex-col">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-2xl">
-                <Star className="text-amber-400 fill-amber-400" /> VIP
+                <Star className="text-amber-400 fill-amber-400" /> Concierge
               </CardTitle>
               <CardDescription>Cuidado de elite com acesso direto à equipe e IA avançada.</CardDescription>
             </CardHeader>
@@ -106,7 +122,7 @@ export default function PatientPlansPage() {
                 </PlanFeature>
                  <PlanFeature>
                     <MessageCircle className="h-4 w-4 inline-block mr-1 text-amber-500"/>
-                    **Prioridade Máxima** na fila de atendimento da equipe humana.
+                    Um responsável da clínica para o check-in semanal.
                 </PlanFeature>
                  <PlanFeature>
                     <Users className="h-4 w-4 inline-block mr-1 text-amber-500"/>
@@ -115,8 +131,13 @@ export default function PatientPlansPage() {
               </ul>
             </CardContent>
              <CardFooter className="flex-col items-start gap-2">
-                 <Button className="w-full" disabled>Upgrade via WhatsApp</Button>
-                 <p className="text-xs text-muted-foreground text-center w-full">Para fazer o upgrade, fale com nossa equipe.</p>
+                {conciergeContact ? (
+                  <Button className="w-full" asChild>
+                    <a href={conciergeContact} target="_blank" rel="noopener noreferrer">Falar com a clínica sobre o Concierge</a>
+                  </Button>
+                ) : (
+                  <p className="text-sm text-muted-foreground">Para conhecer o Concierge, fale com a equipe da sua clínica.</p>
+                )}
             </CardFooter>
           </Card>
 
@@ -134,7 +155,7 @@ export default function PatientPlansPage() {
             </CardHeader>
             <CardContent>
                 <p className="text-center text-muted-foreground">
-                    Para mudar seu plano para Premium ou VIP, basta enviar uma mensagem para nossa equipe no WhatsApp informando seu interesse. Cuidaremos de tudo para você!
+                    Para mudar seu plano para Premium ou Concierge, converse com a equipe da clínica.
                 </p>
             </CardContent>
         </Card>

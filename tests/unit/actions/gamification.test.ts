@@ -76,6 +76,7 @@ describe('Server Action: Gamification', () => {
         const sb = createMockSupabase();
         mockContainer.supabase = sb.mock;
         mockFrom = sb.mockFrom;
+        sb.mock.rpc.mockResolvedValue({ data: true, error: null });
     });
 
     // =================================================================
@@ -226,5 +227,30 @@ describe('Server Action: Gamification', () => {
 
         expect(result.success).toBe(false);
         expect(result.pointsEarned).toBe(0);
+    });
+
+    it.each(['invented', '__proto__', '', 'hidratacao2'])('rejects unknown perspective %s before writing', async perspective => {
+        const result = await registerQuickAction('user-1', 'mood', perspective as any);
+        expect(result.success).toBe(false);
+        expect(mockContainer.supabase.rpc).not.toHaveBeenCalled();
+        expect(mockContainer.supabase.from).not.toHaveBeenCalled();
+    });
+
+    it('does not confirm points when a concurrent update wins', async () => {
+        mockFrom('patients', { data: makePatient(), error: null });
+        mockContainer.supabase.rpc.mockResolvedValue({ data: false, error: null });
+        const result = await registerQuickAction('user-1', 'hydration');
+        expect(result.success).toBe(false);
+        expect(result.pointsEarned).toBe(0);
+    });
+
+    it('commits the profile flag and reward in the same compare-and-swap', async () => {
+        mockFrom('patients', { data: makePatient({ birth_date: '1990-01-01', gender: 'F', goal: 'saude' }), error: null });
+        await awardProfileCompletionPoints();
+        expect(mockContainer.supabase.rpc).toHaveBeenCalledWith('commit_patient_gamification', expect.objectContaining({
+            p_patient_id: 'p1',
+            p_updated: expect.objectContaining({ profileCompletionAwarded: true }),
+        }));
+        expect(mockContainer.supabase.from('patients').update).not.toHaveBeenCalled();
     });
 });

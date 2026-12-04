@@ -5,6 +5,8 @@ import { revalidatePath } from 'next/cache';
 import { BADGE_CATALOG, type BadgeDefinition } from '@/lib/badge-catalog';
 import { checkBadgeUnlocks, type PatientStats } from '@/lib/badge-unlock-logic';
 import { calculateLevel } from '@/lib/level-system';
+import { getAuthenticatedUserAndRole, STAFF_ROLES } from '@/lib/authz';
+import { createServiceRoleClient } from '@/lib/supabase-server-utils';
 
 /**
  * Verifica e concede novos badges ao usuário
@@ -15,9 +17,12 @@ export async function awardNewBadges(userId: string): Promise<{
     newBadges: BadgeDefinition[];
     message: string;
 }> {
-    const supabase = createClient();
-
     try {
+        const auth = await getAuthenticatedUserAndRole();
+        if (auth.userId !== userId && !STAFF_ROLES.includes(auth.role as any)) {
+            return { success: false, newBadges: [], message: 'Acesso negado.' };
+        }
+        const supabase = createServiceRoleClient();
         // 1. Buscar dados do paciente
         const { data: patientData, error: patientError } = await supabase
             .from('patients')
@@ -121,19 +126,17 @@ export async function awardNewBadges(userId: string): Promise<{
         const updatedTotalPoints = (patient.gamification?.totalPoints || 0) + badgeBonusPoints;
 
         // Atualizar no banco (badges + bonus points)
-        const { error: updateError } = await supabase
-            .from('patients')
-            .update({
-                gamification: {
+        const { data: committed, error: updateError } = await supabase.rpc('commit_patient_gamification', {
+                p_patient_id: patient.id,
+                p_expected: patient.gamification ?? null,
+                p_updated: {
                     ...patient.gamification,
                     badges: updatedBadges,
                     totalPoints: updatedTotalPoints,
                 },
-                total_points: updatedTotalPoints,
-            })
-            .eq('user_id', userId);
+            });
 
-        if (updateError) {
+        if (updateError || committed !== true) {
             console.error('Error updating badges:', updateError);
             return { success: false, newBadges: [], message: 'Erro ao salvar badges.' };
         }

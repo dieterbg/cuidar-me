@@ -2,6 +2,8 @@ import { createClient } from '@/lib/supabase-server';
 import { revalidatePath } from 'next/cache';
 import type { StreakData } from '@/lib/types';
 import { differenceInCalendarDays } from 'date-fns';
+import { getAuthenticatedUserAndRole, requireStaff } from '@/lib/authz';
+import { createServiceRoleClient } from '@/lib/supabase-server-utils';
 
 /**
  * Atualiza o streak do usuário baseado na atividade atual
@@ -13,12 +15,17 @@ export async function updateStreak(userId: string): Promise<{
     message: string;
     bonusPoints: number;
 }> {
-    const supabase = createClient();
+    try {
+        if ((await getAuthenticatedUserAndRole()).userId !== userId) throw new Error('Forbidden');
+    } catch {
+        return { success: false, streakData: getDefaultStreak(), message: 'Acesso negado.', bonusPoints: 0 };
+    }
+    const supabase = createServiceRoleClient();
 
     // 1. Buscar dados atuais do paciente
     const { data: patientData, error: fetchError } = await supabase
         .from('patients')
-        .select('gamification')
+        .select('id, gamification')
         .eq('user_id', userId)
         .single();
 
@@ -33,6 +40,8 @@ export async function updateStreak(userId: string): Promise<{
     }
 
     const patient = patientData as any;
+    const expected = structuredClone(patient.gamification);
+    patient.gamification = structuredClone(patient.gamification) || { totalPoints: 0 };
     const today = new Date();
 
     // 2. Inicializar streak se não existir
@@ -97,18 +106,17 @@ export async function updateStreak(userId: string): Promise<{
     }
 
     // 4. Salvar no banco
-    const { error: updateError } = await supabase
-        .from('patients')
-        .update({
-            gamification: {
+    const { data: committed, error: updateError } = await supabase.rpc('commit_patient_gamification', {
+            p_patient_id: patient.id,
+            p_expected: expected ?? null,
+            p_updated: {
                 ...patient.gamification,
                 streak,
-                totalPoints: patient.gamification.totalPoints
+                totalPoints: patient.gamification.totalPoints ?? 0,
             }
-        })
-        .eq('user_id', userId);
+        });
 
-    if (updateError) {
+    if (updateError || committed !== true) {
         console.error('Error updating streak:', updateError);
         return {
             success: false,
@@ -143,7 +151,8 @@ export async function updateStreak(userId: string): Promise<{
  * Executado todo dia 1º do mês às 00:00
  */
 export async function resetMonthlyFreezes(): Promise<{ success: boolean; count: number }> {
-    const supabase = createClient();
+    await requireStaff();
+    const supabase = createServiceRoleClient();
 
     // Buscar todos os pacientes ativos
     const { data: patients, error } = await supabase
@@ -159,23 +168,24 @@ export async function resetMonthlyFreezes(): Promise<{ success: boolean; count: 
     let count = 0;
 
     for (const patient of patients) {
+        const expected = structuredClone(patient.gamification);
         const streak = patient.gamification?.streak;
         if (streak) {
             // Resetar freezes para 2
             streak.streakFreezes = 2;
             streak.freezesUsedThisMonth = 0;
 
-            await supabase
-                .from('patients')
-                .update({
-                    gamification: {
+            const { data: committed, error: updateError } = await supabase.rpc('commit_patient_gamification', {
+                    p_patient_id: patient.id,
+                    p_expected: expected ?? null,
+                    p_updated: {
                         ...patient.gamification,
-                        streak
+                        streak,
+                        totalPoints: patient.gamification.totalPoints ?? 0,
                     }
-                })
-                .eq('id', patient.id);
+                });
 
-            count++;
+            if (!updateError && committed === true) count++;
         }
     }
 

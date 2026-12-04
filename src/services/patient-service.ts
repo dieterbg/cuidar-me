@@ -6,9 +6,8 @@ type Patient = any;
  * Twilio envia "whatsapp:+5551987700099" (com 9o dígito).
  * O DB pode armazenar "+5551987700099", "whatsapp:+555198770099" (sem 9o), etc.
  * 
- * Estratégia de busca em 2 fases:
- * 1. Exact match com todas as variações geradas (rápido)
- * 2. Fallback: busca pelos últimos 8 dígitos usando LIKE (cobre qualquer formato)
+ * Only full-number variants may identify a patient. Never match a suffix:
+ * different country/area codes can share the same subscriber number.
  */
 export async function findPatientByPhone(
     supabase: SupabaseClient,
@@ -20,39 +19,15 @@ export async function findPatientByPhone(
     const candidates = generatePhoneVariants(whatsappNumber);
 
     // Busca todas as variações em uma única query com IN
-    const { data: exactMatch } = await supabase
+    const { data: exactMatch, error } = await supabase
         .from('patients')
         .select('*')
         .in('whatsapp_number', candidates)
-        .limit(1)
         .maybeSingle();
 
-    if (exactMatch) {
-        return exactMatch;
-    }
-
-    // ==========================================
-    // FASE 2: Fallback por últimos 8 dígitos
-    // Nota: Requer índice GIN/trigram para escala em produção
-    // ==========================================
-    const digits = whatsappNumber.replace(/\D/g, '');
-    const last8 = digits.slice(-8);
-    const last9 = digits.slice(-9);
-
-    if (last8.length === 8) {
-        const { data: fuzzyMatch } = await supabase
-            .from('patients')
-            .select('*')
-            .ilike('whatsapp_number', `%${last8}`) // Removido wildcard final para usar melhor o índice se for sufixo
-            .limit(1)
-            .maybeSingle();
-
-        if (fuzzyMatch) {
-            return fuzzyMatch;
-        }
-    }
-
-    return null;
+    // maybeSingle rejects multiple matches instead of choosing a patient.
+    if (error) throw new Error('Patient phone lookup failed or is ambiguous');
+    return exactMatch;
 }
 
 /**

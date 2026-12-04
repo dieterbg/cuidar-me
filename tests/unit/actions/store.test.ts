@@ -1,177 +1,70 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockSupabase } from '../../helpers/supabase-mock-helper';
 
-// --- Mock container ---
-const mockContainer = { supabase: null as any };
-
-vi.mock('@/lib/supabase-server', () => ({
-    createClient: vi.fn(() => mockContainer.supabase),
-}));
-
-vi.mock('next/cache', () => ({
-    revalidatePath: vi.fn(),
-    revalidateTag: vi.fn(),
-}));
-
-// Sessão simulada: paciente 'user-1' logado.
-vi.mock('@/lib/authz', () => ({
-    getAuthenticatedUserAndRole: vi.fn(async () => ({ userId: 'user-1', role: 'paciente' })),
-}));
+const state = vi.hoisted(() => ({ db: null as any }));
+vi.mock('@/lib/supabase-server', () => ({ createClient: () => state.db }));
+vi.mock('@/lib/supabase-server-utils', () => ({ createServiceRoleClient: () => state.db }));
+vi.mock('@/lib/authz', () => ({ getAuthenticatedUserAndRole: vi.fn(async () => ({ userId: 'user-1', role: 'paciente' })) }));
+vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));
 
 import { purchaseStoreItem, getUserTransactions } from '@/ai/actions/store';
+import { getAuthenticatedUserAndRole } from '@/lib/authz';
 
-describe('Server Action: Store', () => {
-    let mockFrom: ReturnType<typeof createMockSupabase>['mockFrom'];
-
-    function makePatient(totalPoints = 500, streakFreezes = 0) {
-        return {
-            id: 'p1',
-            gamification: {
-                totalPoints,
-                level: 3,
-                badges: [],
-                streak: {
-                    currentStreak: 3,
-                    longestStreak: 5,
-                    lastActivityDate: null,
-                    streakFreezes,
-                    freezesUsedThisMonth: 0,
-                },
-            },
-        };
-    }
-
+const key = '33333333-3333-4333-8333-333333333333';
+describe('Store authorization and atomic RPC contract', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        const sb = createMockSupabase();
-        mockContainer.supabase = sb.mock;
-        mockFrom = sb.mockFrom;
+        state.db = createMockSupabase().mock;
+        state.db.rpc.mockResolvedValue({ data: { success: true, message: 'Resgatado!', newBalance: 0, redeemCode: 'ABC12345' }, error: null });
     });
 
-    // =================================================================
-    // STO-01: deduz pontos e registra transação
-    // =================================================================
-    it('STO-01: deduz pontos e registra transação', async () => {
-        mockFrom('patients', { data: makePatient(500, 0), error: null });
-        mockFrom('transactions', { data: null, error: null });
-
-        const result = await purchaseStoreItem('user-1', 'streak_freeze');
-
-        expect(result.success).toBe(true);
-        expect(result.newBalance).toBe(300); // 500 - 200
-        expect(result.message).toContain('sucesso');
+    it('uses only server catalog identity, session owner and idempotency key', async () => {
+        expect((await purchaseStoreItem('user-1', 'ebook_receitas', key)).success).toBe(true);
+        expect(state.db.rpc).toHaveBeenCalledWith('redeem_store_item', { p_user_id: 'user-1', p_item_id: 'ebook_receitas', p_request_id: key });
+        expect(state.db.from).not.toHaveBeenCalled();
     });
 
-    // =================================================================
-    // STO-02: rejeita se saldo insuficiente
-    // =================================================================
-    it('STO-02: rejeita se saldo insuficiente', async () => {
-        mockFrom('patients', { data: makePatient(50), error: null });
-
-        const result = await purchaseStoreItem('user-1', 'streak_freeze');
-
-        expect(result.success).toBe(false);
-        expect(result.message).toContain('insuficiente');
+    it('denies buying on behalf of another user', async () => {
+        expect((await purchaseStoreItem('user-2', 'ebook_receitas', key)).success).toBe(false);
+        expect(state.db.rpc).not.toHaveBeenCalled();
     });
 
-    // =================================================================
-    // STO-03: rejeita se item não existe
-    // =================================================================
-    it('STO-03: rejeita se item não existe', async () => {
-        const result = await purchaseStoreItem('user-1', 'fake_item');
-
-        expect(result.success).toBe(false);
-        expect(result.message).toContain('não encontrado');
+    it('denies anonymous requests', async () => {
+        vi.mocked(getAuthenticatedUserAndRole).mockRejectedValueOnce(new Error('no session'));
+        expect((await purchaseStoreItem('user-1', 'ebook_receitas', key)).success).toBe(false);
+        expect(state.db.rpc).not.toHaveBeenCalled();
     });
 
-    // =================================================================
-    // STO-04: streak_freeze adiciona ao limite
-    // =================================================================
-    it('STO-04: streak_freeze adiciona ao streakFreezes', async () => {
-        mockFrom('patients', { data: makePatient(500, 1), error: null });
-        mockFrom('transactions', { data: null, error: null });
-
-        const result = await purchaseStoreItem('user-1', 'streak_freeze');
-
-        expect(result.success).toBe(true);
-        expect(result.newBalance).toBe(300);
+    it('rejects invalid items and request IDs', async () => {
+        expect((await purchaseStoreItem('user-1', 'unknown', key)).success).toBe(false);
+        expect((await purchaseStoreItem('user-1', 'ebook_receitas', 'bad-key')).success).toBe(false);
+        expect(state.db.rpc).not.toHaveBeenCalled();
     });
 
-    // =================================================================
-    // STO-05: rejeita streak_freeze se já tem 2
-    // =================================================================
-    it('STO-05: rejeita streak_freeze se já tem 2', async () => {
-        mockFrom('patients', { data: makePatient(500, 2), error: null });
-
-        const result = await purchaseStoreItem('user-1', 'streak_freeze');
-
-        expect(result.success).toBe(false);
-        expect(result.message).toContain('máximo');
+    it('never falls back to sequential writes on missing migration or RPC failure', async () => {
+        state.db.rpc.mockResolvedValue({ data: null, error: { message: 'function missing' } });
+        expect((await purchaseStoreItem('user-1', 'ebook_receitas', key)).success).toBe(false);
+        expect(state.db.from).not.toHaveBeenCalled();
     });
 
-    // =================================================================
-    // STO-06: getUserTransactions retorna histórico e saldo
-    // =================================================================
-    describe('getUserTransactions', () => {
-        it('STO-06: retorna histórico ordenado e saldo', async () => {
-            mockFrom('patients', { data: makePatient(300), error: null });
-            mockFrom('transactions', {
-                data: [
-                    { id: 'tx1', item_id: 'streak_freeze', item_name: 'Proteção', cost: 200, transaction_type: 'purchase', created_at: '2026-01-01' },
-                ],
-                error: null,
-            });
-
-            const result = await getUserTransactions('user-1');
-
-            expect(result.balance).toBe(300);
-            expect(result.transactions).toHaveLength(1);
-            expect(result.transactions[0].item_id).toBe('streak_freeze');
-        });
-
-        it('retorna vazio se paciente não encontrado', async () => {
-            mockFrom('patients', { data: null, error: { message: 'not found' } });
-
-            const result = await getUserTransactions('fake');
-
-            expect(result.transactions).toEqual([]);
-            expect(result.balance).toBe(0);
-        });
+    it('returns insufficient balance or benefit limit from the transaction', async () => {
+        state.db.rpc.mockResolvedValue({ data: { success: false, message: 'Saldo insuficiente.', newBalance: 50 }, error: null });
+        expect(await purchaseStoreItem('user-1', 'ebook_receitas', key)).toMatchObject({ success: false, newBalance: 50 });
     });
 
-    // =================================================================
-    // Error: paciente não encontrado na compra
-    // =================================================================
-    it('retorna erro se paciente não encontrado na compra', async () => {
-        mockFrom('patients', { data: null, error: { message: 'not found' } });
-
-        const result = await purchaseStoreItem('fake', 'streak_freeze');
-
-        expect(result.success).toBe(false);
+    it('reuses the supplied purchase key for a retry', async () => {
+        await purchaseStoreItem('user-1', 'ebook_receitas', key);
+        await purchaseStoreItem('user-1', 'ebook_receitas', key);
+        expect(state.db.rpc.mock.calls.map((call: any[]) => call[1].p_request_id)).toEqual([key, key]);
     });
 
-    // =================================================================
-    // SEGURANÇA (auditoria 2026-09-25)
-    // =================================================================
-    it('SEC-STO-01: nega compra em nome de outro usuário', async () => {
-        mockFrom('patients', { data: makePatient(500), error: null });
-
-        const result = await purchaseStoreItem('user-2', 'streak_freeze');
-
-        expect(result.success).toBe(false);
-        expect(result.message).toBe('Acesso negado.');
+    it('does not confirm malformed RPC results', async () => {
+        state.db.rpc.mockResolvedValue({ data: { success: true }, error: null });
+        expect((await purchaseStoreItem('user-1', 'ebook_receitas', key)).success).toBe(false);
     });
 
-    it('SEC-STO-02: código de voucher tem 8 caracteres A-Z0-9', async () => {
-        mockFrom('patients', { data: makePatient(5000), error: null });
-        mockFrom('transactions', { data: null, error: null });
-
-        const redeemable = (await import('@/lib/points-store')).STORE_CATALOG.find((i: any) => i.type === 'redeemable');
-        if (!redeemable) return; // catálogo sem item resgatável
-
-        const result = await purchaseStoreItem('user-1', redeemable.id);
-
-        expect(result.success).toBe(true);
-        expect(result.redeemCode).toMatch(/^[A-Z0-9]{8}$/);
+    it('keeps transaction history scoped to the session', async () => {
+        expect(await getUserTransactions('user-2')).toEqual({ transactions: [], balance: 0 });
+        expect(state.db.from).not.toHaveBeenCalled();
     });
 });

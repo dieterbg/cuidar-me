@@ -55,4 +55,14 @@ describe('Twilio webhook validation', () => {
         await expect(validateTwilioWebhook(req, {})).resolves.toBe(false);
         expect(twilioMock.validateRequest).not.toHaveBeenCalled();
     });
+
+    it('validates the query string as part of the callback signature', async () => {
+        vi.stubEnv('SKIP_TWILIO_VALIDATION', '0');
+        vi.stubEnv('TWILIO_AUTH_TOKEN', 'test-token');
+        twilioMock.validateRequest.mockReturnValue(true);
+        const url = 'https://app.example.test/api/whatsapp/status?dispatch=test-id';
+        const req = new NextRequest(url, { headers: { host: 'app.example.test', 'x-twilio-signature': 'test-signature' } });
+        expect(await validateTwilioWebhook(req, {})).toBe(true);
+        expect(twilioMock.validateRequest).toHaveBeenCalledWith('test-token', 'test-signature', url, {});
+    });
 });

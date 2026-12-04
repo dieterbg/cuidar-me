@@ -1,4 +1,5 @@
 "use client";
+import { getClinicWhatsAppLink } from '@/lib/clinic-contact';
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
@@ -124,6 +125,7 @@ export default function WelcomePage() {
   const isInactive = patient?.status === 'inactive' || patient?.status === 'inactive_cancellation';
   const isProfileComplete = !!patient?.height;
   const isFreemium = patient?.subscription?.plan === 'freemium';
+  const clinicContact = getClinicWhatsAppLink();
   const levelInfo = patient?.gamification?.totalPoints !== undefined ? getLevelInfo(patient.gamification.totalPoints) : null;
   const points = patient?.gamification?.totalPoints || 0;
 
@@ -272,13 +274,13 @@ export default function WelcomePage() {
             </p>
             <div className="p-6 bg-primary/5 rounded-2xl border border-primary/10">
               <p className="text-sm font-medium text-foreground">
-                Para reativar seu plano ou tirar dúvidas, entre em contato com a nossa equipe via WhatsApp.
+                Para retomar o acompanhamento, fale com a equipe da sua clínica.
               </p>
-              <Button asChild className="mt-4 rounded-xl">
-                <a href="https://wa.me/5511999999999" target="_blank" rel="noopener noreferrer">
+              {clinicContact && <Button asChild className="mt-4 rounded-xl">
+                <a href={clinicContact} target="_blank" rel="noopener noreferrer">
                   Falar com Suporte
                 </a>
-              </Button>
+              </Button>}
             </div>
           </div>
         </div>

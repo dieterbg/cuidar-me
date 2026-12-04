@@ -1,11 +1,16 @@
-'use server';
+// Internal processor, not a Server Action. Call only from authenticated workers.
 
 import { createServiceRoleClient } from '@/lib/supabase-server-utils';
-import { generateChatbotReply } from '@/ai/flows/generate-chatbot-reply';
 import { sendWhatsappMessage } from '@/lib/twilio';
+import { getSementeTemplateSid } from '@/lib/semente-whatsapp';
+import { getWelcomeTemplateSid } from '@/ai/onboarding';
 import { transformPatientFromSupabase } from '@/lib/supabase-transforms';
 import { loggers } from '@/lib/logger';
 import { buildWeeklySummaryMessage } from '@/lib/data';
+import { isOptOutMessage, isUrgentMessage } from '@/lib/message-safety';
+import { checkinResponseWindowMs } from '@/lib/checkin-context';
+import { WhatsAppPolicyError, WhatsAppDeliveryError } from '@/lib/whatsapp-policy';
+import { completePatientProtocol } from '@/lib/protocol-completion';
 
 const logger = loggers.ai;
 
@@ -30,8 +35,8 @@ export async function handlePatientReply(
             messageSid 
         });
 
-        // 0. Idempotency check: Removido pois twilio_sid não existe no DB.
-        // Se houver necessidade de idempotência rigorosa, deve-se adicionar a coluna twilio_sid (texto, único) na tabela messages.
+        // The incoming queue owns deduplication and execution. Do not replay a
+        // failed handler: its earlier messages/rewards may already be committed.
 
         // 1. Buscar paciente (agora APENAS busca, não cria)
         const { findPatientByPhone } = await import('@/services/patient-service');
@@ -44,16 +49,58 @@ export async function handlePatientReply(
             plan: patientRaw?.plan
         });
 
-        // Se não encontrou paciente, envia mensagem de cadastro e encerra
-
-        // Se não encontrou paciente, envia mensagem de cadastro e encerra
+        // Consent and safety also apply to numbers without a patient record.
         if (!patient) {
+            if (isOptOutMessage(messageText)) {
+                const { handleOptOut } = await import('@/ai/handlers/opt-out-handler');
+                return await handleOptOut(null, whatsappNumber, supabase);
+            }
+            if (isUrgentMessage(messageText)) {
+                const sent = await sendWhatsappMessage(whatsappNumber,
+                    'Esta conversa nao e um servico de emergencia. Se houver risco imediato, procure atendimento de urgencia agora. Nao foi possivel vincular seu relato a um cadastro; entre em contato diretamente com a clinica.',
+                    { purpose: 'safety' });
+                return { success: !!sent };
+            }
             logger.info('Unknown number, sending registration link', { messageSid });
-            const registrationLink = `https://clinicadornelles.com.br/cadastro?phone=${encodeURIComponent(whatsappNumber)}`;
-            const messageText = `Olá! 👋 Notamos que você ainda não possui um cadastro completo conosco. Para utilizar nossa assistente virtual, por favor entre em contato com a Clínica Dornelles para se cadastrar: ${registrationLink}`;
+            const registrationLink = 'https://www.clinicadornelles.com.br/paciente?modo=cadastro';
+            const registrationMessage = `Olá! 👋 Ainda não encontramos um cadastro para este número. Você pode criar sua conta no portal da Clínica Dornelles: ${registrationLink}`;
             
-            await sendWhatsappMessage(whatsappNumber, messageText);
-            return { success: true };
+            const sent = await sendWhatsappMessage(whatsappNumber, registrationMessage);
+            return { success: !!sent };
+        }
+
+        // Persist the incoming request even when a commercial quota is exhausted.
+        const { error: insertError } = await supabase.from('messages').insert({
+            patient_id: patient.id,
+            sender: 'patient',
+            text: messageText,
+        });
+        const priorityMessage = isOptOutMessage(messageText) || isUrgentMessage(messageText);
+        if (insertError && !priorityMessage) throw insertError;
+        if (insertError) logger.error('Failed to persist safety request history', { patientId: patient.id });
+
+        const { error: contextError } = await supabase.from('patients').update({
+            last_message: messageText,
+            last_message_timestamp: new Date().toISOString(),
+        }).eq('id', patient.id);
+        if (contextError && !priorityMessage) throw contextError;
+
+        // Safety and channel consent must not depend on plan, onboarding or AI.
+        if (isOptOutMessage(messageText)) {
+            const { handleOptOut } = await import('@/ai/handlers/opt-out-handler');
+            return await handleOptOut(patient, whatsappNumber, supabase);
+        }
+        if (isUrgentMessage(messageText)) {
+            const { handleEmergency } = await import('@/ai/handlers/emergency-handler');
+            return await handleEmergency(patient, messageText, whatsappNumber, supabase, messageSid);
+        }
+        if (patientRaw?.whatsapp_opted_out_at) return { success: true };
+
+        const { getWhatsAppOnboardingStage, handleOnboardingReply } = await import('@/ai/actions/onboarding');
+        const onboardingStage = await getWhatsAppOnboardingStage(patient.id);
+        if (onboardingStage === 'active') {
+            const result = await handleOnboardingReply(patient.id, whatsappNumber, messageText);
+            return { success: result.success };
         }
 
         // =====================================================
@@ -88,7 +135,7 @@ export async function handlePatientReply(
 
             const currentCount = msgCount ?? 0;
 
-            if (currentCount >= planLimit.count) {
+            if (currentCount > planLimit.count) {
                 logger.warn('Rate limit hit', { 
                     patientId: patient.id, 
                     plan: patientPlan, 
@@ -96,71 +143,28 @@ export async function handlePatientReply(
                 });
                 
                 const limitMsg = patientPlan === 'freemium'
-                    ? "Obrigado pela sua mensagem! 😊\n\nNo plano Gratuito, você recebe dicas de saúde.\n\nVocê já utilizou suas 3 consultas inteligentes gratuitas da semana! Para continuar conversando comigo 24h por dia e ter protocolos de cuidado, assine o plano Premium.\n\n💎 Quer ir além? Com o Plano **Premium** você tem:\n✅ Assistente de saúde com IA 24h\n✅ Check-in diário personalizado\n✅ Gamificação e conquistas\n✅ Protocolos de acompanhamento\n\nAcesse e faça o upgrade: https://clinicadornelles.com.br/portal/journey"
+                    ? 'Você utilizou suas três interações gratuitas da semana. Conheça o acompanhamento semanal do Premium: https://www.clinicadornelles.com.br/portal/plans'
                     : "Você atingiu o limite diário de mensagens. Tente novamente amanhã! 😊";
                 
-                await sendWhatsappMessage(whatsappNumber, limitMsg);
+                const sent = await sendWhatsappMessage(whatsappNumber, limitMsg);
+                if (!sent) return { success: false, error: 'Reply was not accepted' };
 
                 // Salvar no histórico para o admin ver o bloqueio
-                await supabase.from('messages').insert({
+                const { error: historyError } = await supabase.from('messages').insert({
                     patient_id: patient.id,
                     sender: 'system',
                     text: limitMsg,
                 });
+                if (historyError) throw historyError;
 
                 return { success: true };
             }
             
             // Soft warning check for freemium
-            if (patientPlan === 'freemium' && currentCount === planLimit.count - 1) {
-                freemiumWarnings = "\n\n💡 *Aviso:* Esta é sua última mensagem gratuita da semana. Assine o Premium para ter conversas ilimitadas!";
+            if (patientPlan === 'freemium' && currentCount === planLimit.count) {
+                freemiumWarnings = '\n\nEsta e sua ultima interacao gratuita da semana. O Premium oferece mais interacoes e acompanhamento semanal por protocolo.';
             }
         }
-
-        // 2. Salvar mensagem (sem twilio_sid pois a coluna não existe no banco atual)
-        const { error: insertError } = await supabase.from('messages').insert({
-            patient_id: patient.id,
-            sender: 'patient',
-            text: messageText,
-        });
-
-        if (insertError) {
-            logger.error('Insert message error', insertError, { patientId: patient.id });
-            throw insertError;
-        }
-
-        await supabase.from('patients').update({
-            last_message: messageText,
-            last_message_timestamp: new Date().toISOString(),
-        }).eq('id', patient.id);
-
-        // =====================================================
-        // 🛑 GATE 1: OPT-OUT (SAIR)
-        // Determinístico, alta prioridade
-        // =====================================================
-        const OPT_OUT_KEYWORDS = ['sair', 'stop', 'cancelar', 'parar', 'unsubscribe'];
-        const normalizedMsg = messageText.toLowerCase().trim();
-
-        if (OPT_OUT_KEYWORDS.includes(normalizedMsg)) {
-            logger.info('Opt-out keyword detected', { patientId: patient.id, keyword: normalizedMsg });
-            const { handleOptOut } = await import('@/ai/handlers/opt-out-handler');
-            await handleOptOut(patient, whatsappNumber, supabase);
-            return { success: true };
-        }
-
-        // =====================================================
-        // 🚀 GATE 2: ONBOARDING ATIVO
-        // Intercepta qualquer mensagem se o paciente estiver em onboarding
-        // =====================================================
-        const { isOnboardingActive, handleOnboardingReply } = await import('@/ai/actions/onboarding');
-        const onboardingActive = await isOnboardingActive(patient.id);
-
-        if (onboardingActive) {
-            logger.info('Routing to onboarding handler', { patientId: patient.id });
-            const result = await handleOnboardingReply(patient.id, whatsappNumber, messageText, patient.fullName);
-            return { success: result.success };
-        }
-
 
         // =====================================================
         // 🚀 FLUXO DE BOAS-VINDAS (PRIMEIRO CONTATO)
@@ -172,12 +176,11 @@ export async function handlePatientReply(
             .eq('patient_id', patient.id)
             .eq('sender', 'system');
 
-        if (systemMessageCount === 0) {
+        if (systemMessageCount === 0 && onboardingStage === 'none') {
             const { sendWelcomeMessage } = await import('@/ai/handlers/welcome-handler');
 
             logger.info('First contact detected, sending welcome message', { patientId: patient.id });
-            await sendWelcomeMessage(patient, supabase);
-            return { success: true };
+            return await sendWelcomeMessage(patient, supabase);
         }
 
         // =====================================================
@@ -189,28 +192,6 @@ export async function handlePatientReply(
         // =====================================================
 
         // =====================================================
-        // 🚨 GATE DE EMERGÊNCIA POR KEYWORDS (prioridade máxima)
-        // =====================================================
-        const EMERGENCY_PATTERNS = [
-            /dor.{0,15}(peito|braço|cabeça\s+forte|torax)/i,
-            /desmai|desfale|apag|perd.{0,10}(consciência|sentidos)/i,
-            /suicid|me\s+mat|não\s+aguento\s+mais|não\s+vejo\s+saída|quero\s+sumir/i,
-            /não\s+consigo\s+respir|falta\s+de\s+ar|sufoc/i,
-            /reação.{0,15}(medicamento|alergi|remédio)/i,
-            /visão\s+(escurec|embara)|quase\s+desmaiei/i,
-            /tremed?eira|suando\s+frio|convuls/i,
-            /inchaço.{0,15}(língua|garganta|rosto)/i,
-        ];
-
-        const isEmergencyByKeyword = EMERGENCY_PATTERNS.some(p => p.test(messageText));
-
-        if (isEmergencyByKeyword) {
-            logger.info('Emergency keyword match detected', { patientId: patient.id });
-            const { handleEmergency } = await import('@/ai/handlers/emergency-handler');
-            return await handleEmergency(patient, messageText, whatsappNumber, supabase);
-        }
-
-        // =====================================================
         // 🎮 GATE DE CHECK-IN PENDENTE (leitura direta do DB)
         // Se last_checkin_type está preenchido e dentro de 2h,
         // tenta processar como resposta simples (A/B/C, Sim/Não, número).
@@ -219,9 +200,7 @@ export async function handlePatientReply(
         const pendingType = (patientRaw as any).last_checkin_type as string | null;
         const pendingAt = (patientRaw as any).last_checkin_at ? new Date((patientRaw as any).last_checkin_at) : null;
         const ageMs = pendingAt ? Date.now() - pendingAt.getTime() : null;
-        const checkinWindowMs = pendingType?.includes('Check-in Semanal')
-            ? 72 * 60 * 60 * 1000
-            : 2 * 60 * 60 * 1000;
+        const checkinWindowMs = checkinResponseWindowMs(pendingType || '');
         const isPendingCheckin = pendingType && pendingAt &&
             (ageMs! < checkinWindowMs);
 
@@ -287,7 +266,7 @@ export async function handlePatientReply(
             });
 
             const { handleEmergency } = await import('./handlers/emergency-handler');
-            return await handleEmergency(patient, messageText, whatsappNumber, supabase);
+            return await handleEmergency(patient, messageText, whatsappNumber, supabase, messageSid);
         }
 
         // ... (resto do código)
@@ -317,35 +296,32 @@ export async function handlePatientReply(
         const { handleAIConversation: defaultConv } = await import('@/ai/handlers/conversation-handler');
         return await defaultConv(patient, messageText, whatsappNumber, supabase, freemiumWarnings);
 
-    } catch (error: any) {
-        logger.error('Error in handlePatientReply', { 
-            error: error.message, 
-            stack: error.stack,
-            whatsappNumber 
-        });
-        try {
-            const supabase = createServiceRoleClient();
-            await supabase.from('messages').insert({
-                patient_id: patient?.id || null,
-                sender: 'system',
-                text: `[FATAL-ERROR] handlePatientReply: ${error.message || error}`
-            });
-        } catch (logErr) {
-            logger.error('Failed to log error to DB', logErr);
-        }
-        return { success: false, error: error.message };
+    } catch {
+        // Do not copy raw provider/DB errors into the clinical conversation.
+        logger.error('Patient message processing failed', { patientId: patient?.id, messageSid });
+        return { success: false, error: 'Patient message processing failed' };
     }
 }
 
 /**
  * Processa fila de mensagens agendadas
  */
-export async function processMessageQueue(externalSupabase?: any): Promise<{ success: boolean; processed: number; skipped?: number; error?: string }> {
+export async function processMessageQueue(externalSupabase?: any): Promise<{ success: boolean; processed: number; skipped?: number; failed?: number; error?: string }> {
     const supabase = externalSupabase || createServiceRoleClient();
     const now = new Date();
     const MAX_AGE_HOURS = 24;
     const BATCH_LIMIT = 30;
     const CONCURRENT = 10; // mensagens Twilio em paralelo por chunk
+
+    // A dead worker may have reached Twilio. Surface uncertain sends for
+    // reconciliation instead of retrying them blindly and duplicating care.
+    const { data: abandoned, error: recoveryError } = await supabase.from('scheduled_messages')
+        .update({ status: 'error', delivery_state: 'unknown', error_info: 'Worker lease expired; reconcile delivery before retry' })
+        .eq('status', 'pending')
+        .lt('processing_started_at', new Date(now.getTime() - 10 * 60 * 1000).toISOString())
+        .select('id');
+    if (recoveryError) return { success: false, processed: 0, error: 'Unable to reconcile expired queue claims' };
+    let failed = abandoned?.length || 0;
 
     // ── Env vars computados uma vez (não por mensagem) ──
     const env = (key: string) => process.env[key]?.trim();
@@ -361,6 +337,7 @@ export async function processMessageQueue(externalSupabase?: any): Promise<{ suc
         .from('scheduled_messages')
         .select('*')
         .eq('status', 'pending')
+        .is('processing_started_at', null)
         .lte('send_at', now.toISOString())
         .order('send_at', { ascending: true })
         .limit(BATCH_LIMIT * 5);
@@ -370,7 +347,7 @@ export async function processMessageQueue(externalSupabase?: any): Promise<{ suc
         return { success: false, processed: 0, error: queueError.message };
     }
     if (!pendingMessages || pendingMessages.length === 0) {
-        return { success: true, processed: 0 };
+        return { success: failed === 0, processed: 0, failed };
     }
 
     // ── 2. Filtrar: limite por paciente + stale ──
@@ -380,7 +357,7 @@ export async function processMessageQueue(externalSupabase?: any): Promise<{ suc
 
     for (const msg of pendingMessages) {
         const ageHours = (now.getTime() - new Date(msg.send_at).getTime()) / 3600000;
-        if (ageHours > MAX_AGE_HOURS) { staleMessages.push(msg); continue; }
+        if (ageHours > MAX_AGE_HOURS || (msg.expires_at && new Date(msg.expires_at) <= now)) { staleMessages.push(msg); continue; }
         const count = patientCountMap.get(msg.patient_id) || 0;
         if (count >= 10) continue;
         patientCountMap.set(msg.patient_id, count + 1);
@@ -390,30 +367,31 @@ export async function processMessageQueue(externalSupabase?: any): Promise<{ suc
 
     // Marcar stale em paralelo (sem bloquear)
     if (staleMessages.length > 0) {
-        await Promise.all(staleMessages.map((msg: any) => {
+        const expiredWrites = await Promise.all(staleMessages.map((msg: any) => {
             const h = ((now.getTime() - new Date(msg.send_at).getTime()) / 3600000).toFixed(0);
             logger.debug('Skipping stale message', { messageId: msg.id, ageHours: h });
             return supabase.from('scheduled_messages')
-                .update({ status: 'sent', error_info: `Skipped: ${h}h late` })
-                .eq('id', msg.id);
+                .update({ status: 'error', delivery_state: 'cancelled', error_info: `Expired: ${h}h late` })
+                .eq('id', msg.id).eq('status', 'pending').is('processing_started_at', null);
         }));
+        failed += expiredWrites.filter(write => write.error).length;
     }
 
-    if (toProcess.length === 0) return { success: true, processed: 0, skipped: staleMessages.length };
+    if (toProcess.length === 0) return { success: failed === 0, processed: 0, failed, skipped: staleMessages.length };
 
     // ── 3. PRE-FETCH paciente + protocolo em UMA query (elimina N+1) ──
     const uniquePatientIds = [...new Set(toProcess.map((m: any) => m.patient_id))];
-    const { data: patientRows } = await supabase
+    const { data: patientRows, error: patientsError } = await supabase
         .from('patients')
         .select(`
-            id, user_id, full_name, gamification, total_points, level,
-            patient_protocols!inner (
-                id, current_day, is_active,
+            id, user_id, full_name, whatsapp_number, whatsapp_opted_out_at, plan, status, gamification, total_points, level,
+            patient_protocols (
+                id, current_day, is_active, completed_at,
                 protocols:protocol_id ( id, name, duration_days )
             )
         `)
-        .in('id', uniquePatientIds)
-        .eq('patient_protocols.is_active', true);
+        .in('id', uniquePatientIds);
+    if (patientsError) return { success: false, processed: 0, error: 'Unable to load queue recipients' };
 
     const patientMap = new Map<string, any>(
         (patientRows || []).map((p: any) => [p.id, p])
@@ -425,12 +403,13 @@ export async function processMessageQueue(externalSupabase?: any): Promise<{ suc
 
     for (let i = 0; i < toProcess.length; i += CONCURRENT) {
         const chunk = toProcess.slice(i, i + CONCURRENT);
-        const results = await Promise.all(
+        const results = await Promise.allSettled(
             chunk.map((msg: any) => _processSingleMessage(msg, supabase, patientMap, now, templateConfig))
         );
-        for (const r of results) {
-            if (r === 'sent' || r === 'orphaned') processed++;
-            else if (r === 'skipped' || r === 'failed') skipped++;
+        for (const result of results) {
+            if (result.status === 'rejected' || result.value === 'failed') failed++;
+            else if (result.value === 'sent') processed++;
+            else skipped++;
         }
     }
 
@@ -439,7 +418,7 @@ export async function processMessageQueue(externalSupabase?: any): Promise<{ suc
         skipped, 
         patientsCount: uniquePatientIds.length 
     });
-    return { success: true, processed, skipped };
+    return { success: failed === 0, processed, skipped, failed };
 }
 
 /**
@@ -456,19 +435,39 @@ async function _processSingleMessage(
     const { usingNewTemplates, sidPesagem, sidCheckin, sidRegistro } = templateConfig;
 
     const patientRow = patientMap.get(msg.patient_id);
+    const isCompletion = msg.metadata?.protocolCompletion === true;
+    const candidates = (patientRow?.patient_protocols || []).filter((p: any) => {
+        if (msg.metadata?.patientProtocolId) return p.id === msg.metadata.patientProtocolId;
+        return p.is_active && (!msg.metadata?.protocolId || p.protocols?.id === msg.metadata.protocolId);
+    });
+    const patientProtocol = candidates.length === 1 ? candidates[0] : null;
+    const validProtocol = isCompletion
+        ? !!msg.metadata?.patientProtocolId && !!patientProtocol?.completed_at && !patientProtocol.is_active
+        : !!patientProtocol?.is_active;
 
-    // IDENTITY GUARD: Se o paciente não existe ou não tem protocolo ativo, cancela a mensagem para não travar a fila
-    if (!patientRow) {
+    const messageType = msg.metadata?.type;
+    const welcome = messageType === 'onboarding_welcome';
+    const welcomeSid = welcome ? getWelcomeTemplateSid() : undefined;
+    const sementeKind = messageType === 'semente_tip' || messageType === 'semente_invite' ? messageType : null;
+    const sementeSid = sementeKind ? getSementeTemplateSid(sementeKind) : undefined;
+
+    // Do not let a retired or unconfigured campaign message fall back to free-form WhatsApp.
+    if (!patientRow || patientRow.whatsapp_opted_out_at || (msg.source === 'protocol' && (!validProtocol || patientRow.status !== 'active'))
+        || messageType === 'freemium_tip'
+        || (welcome && (!welcomeSid || patientRow.plan !== msg.metadata.plan || patientRow.status !== 'active'))
+        || (sementeKind && (!sementeSid || patientRow.plan !== 'freemium' || patientRow.status !== 'active'))) {
         logger.warn('Identidade órfã detectada na fila. Cancelando mensagem.', { 
             messageId: msg.id, 
             patientId: msg.patient_id 
         });
-        await supabase.from('scheduled_messages')
+        const { error: cancelError } = await supabase.from('scheduled_messages')
             .update({ 
-                status: 'sent', // Marcamos como sent (processed) para tirar da fila de pendentes
-                error_info: 'Orphaned: Patient not found or inactive' 
+                status: 'error',
+                delivery_state: 'cancelled',
+                error_info: 'Cancelled: ineligible recipient, campaign or protocol'
             })
-            .eq('id', msg.id);
+            .eq('id', msg.id).eq('status', 'pending').is('processing_started_at', null);
+        if (cancelError) throw cancelError;
         return 'orphaned';
     }
 
@@ -476,9 +475,22 @@ async function _processSingleMessage(
     let contentSid: string | undefined;
     let contentVariables: Record<string, string> | undefined;
     let messageContent = msg.message_content;
+    let historyContent = messageContent;
+
+    if (welcomeSid) {
+        contentSid = welcomeSid;
+        const plan = patientRow.plan === 'vip' ? ['⭐', 'Concierge'] : patientRow.plan === 'premium' ? ['💎', 'Premium'] : ['🌱', 'Semente'];
+        contentVariables = { '1': patientRow.full_name?.trim() || 'Paciente', '2': plan[0], '3': plan[1] };
+    }
+
+    if (sementeKind && sementeSid) {
+        const firstName = patientRow.full_name?.trim().split(/\s+/)[0] || 'tudo bem';
+        contentSid = sementeSid;
+        contentVariables = sementeKind === 'semente_tip' ? { '1': firstName, '2': messageContent } : { '1': firstName };
+    }
 
     if (msg.metadata?.weeklyMessageRole === 'weekly_summary') {
-        const activeProto = patientRow?.patient_protocols?.[0];
+        const activeProto = patientProtocol;
         const protocolId = msg.metadata?.protocolId || activeProto?.protocols?.id || '';
         const week = Number(msg.metadata?.protocolWeek || 1);
         const weeklyKey = `${protocolId}:week:${week}`;
@@ -492,6 +504,9 @@ async function _processSingleMessage(
             weightKg: weeklyScore?.weightKg ?? null,
             totalPoints: patientRow?.gamification?.totalPoints ?? patientRow?.total_points ?? null,
         });
+        // Login links are bearer credentials: send them, but never copy them
+        // to the chat history consumed by staff views or conversational AI.
+        historyContent = messageContent;
 
         // Tentar gerar Magic Link nativo para o portal
         try {
@@ -527,7 +542,7 @@ async function _processSingleMessage(
         const protocolDay = metadata.protocolDay || 1;
         // patientRow já foi obtido pelo Identity Guard acima
         const patientName = patientRow?.full_name?.split(' ')[0] || 'lá';
-        const activeProto = patientRow?.patient_protocols?.[0];
+        const activeProto = patientProtocol;
         const protocolName = activeProto?.protocols?.name || 'Cuidar.me';
         const durationDays = activeProto?.protocols?.duration_days || protocolDay;
 
@@ -552,12 +567,14 @@ async function _processSingleMessage(
     }
 
     // ── Atomic claim: só prossegue se ganhou o lock ──
-    const { data: claimed } = await supabase
+    const { data: claimed, error: claimError } = await supabase
         .from('scheduled_messages')
-        .update({ status: 'sent', error_info: 'claiming...' })
+        .update({ processing_started_at: now.toISOString(), delivery_state: 'processing', attempt_count: (msg.attempt_count || 0) + 1 })
         .eq('id', msg.id)
         .eq('status', 'pending')
+        .is('processing_started_at', null)
         .select('id');
+    if (claimError) throw claimError;
 
     if (!claimed || claimed.length === 0) {
         console.log(`[QUEUE] ⏭ Msg ${msg.id} já reivindicada — skip`);
@@ -565,9 +582,30 @@ async function _processSingleMessage(
     }
 
     // ── Enviar via Twilio ──
-    const twilioSid = await sendWhatsappMessage(msg.patient_whatsapp_number, messageContent, {
-        contentSid, contentVariables
-    });
+    let twilioSid: string | null;
+    try {
+        twilioSid = await sendWhatsappMessage(patientRow.whatsapp_number, messageContent, {
+            contentSid, contentVariables, purpose: 'proactive', scheduledMessageId: msg.id,
+        });
+    } catch (error) {
+        const limited = error instanceof WhatsAppPolicyError && error.reason === 'weekly_limit';
+        const blocked = error instanceof WhatsAppPolicyError && ['opt_out', 'consent_required', 'inactive_patient'].includes(error.reason);
+        const retryable = error instanceof WhatsAppDeliveryError && error.retryable && (msg.attempt_count || 0) < 2;
+        const retryAt = limited ? (error as WhatsAppPolicyError).retryAt :
+            new Date(now.getTime() + 5 * 60 * 1000 * ((msg.attempt_count || 0) + 1)).toISOString();
+        const expired = !!msg.expires_at && new Date(retryAt || now).getTime() >= new Date(msg.expires_at).getTime();
+        const retry = !expired && ((limited && !!retryAt) || retryable);
+        const { error: persistError } = await supabase.from('scheduled_messages').update({
+            status: retry ? 'pending' : 'error',
+            delivery_state: retry ? 'pending' : blocked || expired ? 'cancelled' :
+                error instanceof WhatsAppDeliveryError && !error.ambiguous ? 'failed' : 'unknown',
+            processing_started_at: null,
+            ...(retry ? { send_at: retryAt } : {}),
+            error_info: expired ? 'Cancelled: retry would exceed message expiry' : limited ? 'Deferred: weekly communication limit' : blocked ? 'Cancelled: WhatsApp consent or patient status' : 'Send failed; inspect dispatch outcome',
+        }).eq('id', msg.id).eq('delivery_state', 'processing');
+        if (persistError) throw persistError;
+        return limited || blocked ? 'skipped' : 'failed';
+    }
 
     if (twilioSid) {
         const checkinTitle = msg.metadata?.checkinTitle || msg.metadata?.title || msg.metadata?.messageTitle || 'Mensagem do Sistema';
@@ -577,7 +615,7 @@ async function _processSingleMessage(
             || (!!msg.metadata?.isGamification && !msg.metadata?.weeklyMessageRole);
 
         // Três writes em paralelo (context + mark sent + log)
-        await Promise.all([
+        const writes = await Promise.all([
             shouldSetCheckinContext ? supabase.from('patients').update({
                 last_checkin_type: checkinTitle,
                 last_checkin_at: new Date().toISOString()
@@ -585,57 +623,47 @@ async function _processSingleMessage(
 
             supabase.from('scheduled_messages').update({
                 status: 'sent',
+                delivery_state: 'accepted',
+                twilio_sid: twilioSid,
+                processing_started_at: null,
                 sent_at: new Date().toISOString(),
                 error_info: `Sent via Twilio SID: ${twilioSid}${contentSid ? ' (Template)' : ''}`
-            }).eq('id', msg.id),
+            }).eq('id', msg.id).eq('delivery_state', 'processing'),
 
             supabase.from('messages').insert({
                 patient_id: msg.patient_id,
                 sender: 'system',
-                text: messageContent,
+                text: historyContent,
                 metadata: msg.metadata || null,
             }),
         ]);
+        if (writes.some(write => write?.error)) throw new Error('Unable to persist queue outcome');
 
         // Avançar current_day se todas as msgs due foram enviadas
-        if (msg.source === 'protocol') {
-            const protocolDay = msg.metadata?.protocolDay;
-            const { count: remainingDueCount } = await supabase
+        if (msg.source === 'protocol' && !isCompletion) {
+            const protocolDay = Number(msg.metadata?.protocolDay);
+            const { count: remainingDueCount, error: remainingError } = await supabase
                 .from('scheduled_messages')
                 .select('*', { count: 'exact', head: true })
                 .eq('patient_id', msg.patient_id)
                 .eq('status', 'pending')
                 .eq('source', 'protocol')
                 .lte('send_at', now.toISOString());
+            if (remainingError) throw remainingError;
 
             if (!remainingDueCount || remainingDueCount === 0) {
-                const patientRow = patientMap.get(msg.patient_id);
-                const pp = patientRow?.patient_protocols?.[0];
+                const pp = patientProtocol;
 
                 if (pp && protocolDay) {
                     const nextDay = protocolDay + 1;
                     const durationDays = pp.protocols?.duration_days || 90;
 
                     if (nextDay > durationDays) {
-                        await supabase.from('patient_protocols').update({
-                            current_day: nextDay, is_active: false, completed_at: new Date().toISOString()
-                        }).eq('id', pp.id);
-                        try {
-                            const { data: patRow } = await supabase.from('patients').select('total_points, badges').eq('id', msg.patient_id).single();
-                            if (patRow) {
-                                const badges = patRow.badges || [];
-                                const hasBadge = badges.some((b: any) =>
-                                    typeof b === 'string' ? b === 'protocol_complete' : b?.id === 'protocol_complete'
-                                );
-                                await supabase.from('patients').update({
-                                    total_points: (patRow.total_points || 0) + 300,
-                                    badges: hasBadge ? badges : [...badges, 'protocol_complete']
-                                }).eq('id', msg.patient_id);
-                            }
-                        } catch {}
-                        console.log(`[QUEUE] 🎉 Protocolo completo: ${msg.patient_id} (dia ${protocolDay}/${durationDays})`);
+                        await completePatientProtocol(supabase, pp.id, nextDay);
                     } else if (nextDay > pp.current_day) {
-                        await supabase.from('patient_protocols').update({ current_day: nextDay }).eq('id', pp.id);
+                        const { error: progressError } = await supabase.from('patient_protocols')
+                            .update({ current_day: nextDay }).eq('id', pp.id).eq('is_active', true).lt('current_day', nextDay);
+                        if (progressError) throw progressError;
                         console.log(`[QUEUE] ↗️ ${msg.patient_id}: dia ${pp.current_day} → ${nextDay}`);
                     }
                 }
@@ -645,7 +673,9 @@ async function _processSingleMessage(
         return 'sent';
     } else {
         await supabase.from('scheduled_messages').update({
-            status: 'sent',
+            status: 'error',
+            delivery_state: 'failed',
+            processing_started_at: null,
             error_info: `FAILED to send via Twilio API${contentSid ? ` (ContentSID: ${contentSid})` : ''}`
         }).eq('id', msg.id);
         return 'failed';
@@ -740,7 +770,7 @@ Como está indo? 😊`;
 
             try {
                 // Enviar WhatsApp
-                await sendWhatsappMessage(protocol.patient.whatsapp_number, reminderMessage);
+                await sendWhatsappMessage(protocol.patient.whatsapp_number, reminderMessage, { purpose: 'proactive' });
 
                 // Salvar na tabela de mensagens
                 await supabase.from('messages').insert({

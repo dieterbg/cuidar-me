@@ -2,10 +2,11 @@
 
 import { createClient } from '@/lib/supabase-server';
 import { createServiceRoleClient } from '@/lib/supabase-server-utils';
-import { sendWhatsappMessage as sendWhatsappMessageTwilio } from '@/lib/twilio';
 import { loggers } from '@/lib/logger';
 import { addMessageRecord } from '@/lib/message-store';
 import { authErrorMessage, requirePatientOwnerOrStaff, requireStaff } from '@/lib/authz';
+import type { ManualSendResult, ManualAttemptLookup, ManualAttemptCancellation } from '@/lib/manual-whatsapp';
+import { sendManualWhatsAppInternal, reconcileManualWhatsAppInternal, cancelManualWhatsAppInternal } from '@/lib/manual-whatsapp-store';
 
 const log = loggers.admin;
 
@@ -40,38 +41,20 @@ export async function addMessage(
 
 export async function addMessageAndSendWhatsapp(
     patientId: string,
-    to: string,
-    text: string
-): Promise<{ success: boolean; error?: string }> {
-    try {
-        await requireStaff();
+    _to: string,
+    text: string,
+    attemptId?: string
+): Promise<ManualSendResult> {
+    return sendManualWhatsAppInternal(patientId, text, attemptId);
+}
 
-        // 1. Enviar via Twilio
-        const sent = await sendWhatsappMessageTwilio(to, text);
-        if (!sent) {
-            throw new Error("A mensagem não pôde ser enviada via Twilio.");
-        }
+/** Consult/repair persisted records only. This action never sends to the provider. */
+export async function getManualWhatsappState(patientId: string, attemptId?: string): Promise<ManualAttemptLookup> {
+    return reconcileManualWhatsAppInternal(patientId, attemptId);
+}
 
-        // 2. Salvar no banco
-        await addMessageRecord(patientId, { sender: 'me', text });
-
-        // 3. Audit — manual send by staff
-        const { actorId, actorRole } = await getActor();
-        await log.audit({
-            actorId,
-            actorRole,
-            action: 'send_whatsapp_manual',
-            resourceType: 'patient',
-            resourceId: patientId,
-            patientId,
-            metadata: { twilioSid: sent, textLength: text.length },
-        });
-
-        return { success: true };
-    } catch (error: any) {
-        console.error('[Server Action] Erro em addMessageAndSendWhatsapp:', error);
-        return { success: false, error: error.message };
-    }
+export async function cancelManualWhatsappAttempt(patientId: string, attemptId: string): Promise<ManualAttemptCancellation> {
+    return cancelManualWhatsAppInternal(patientId, attemptId);
 }
 
 import type { ScheduledMessage } from '@/lib/types';
@@ -179,8 +162,10 @@ export async function updateScheduledMessage(
 }
 
 export async function resolvePatientAttention(
-    patientId: string
-): Promise<{ success: boolean; error?: string }> {
+    patientId: string,
+    requestId: string
+): Promise<{ success: true; requestId: string; status: 'resolved' | 'already_resolved'; remainingOpen: number }
+    | { success: false; error: string }> {
     let auth;
     try {
         auth = await requireStaff();
@@ -188,46 +173,30 @@ export async function resolvePatientAttention(
         return { success: false, error: authErrorMessage(error) };
     }
 
-    const supabase = createServiceRoleClient();
-
-    // Update patient to clear attention flag
-    const { error: patientError } = await supabase
-        .from('patients')
-        .update({ needs_attention: false })
-        .eq('id', patientId);
-
-    if (patientError) {
-        console.error('Error resolving patient attention:', patientError);
-        return { success: false, error: patientError.message };
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (typeof patientId !== 'string' || typeof requestId !== 'string'
+        || !uuid.test(patientId) || !uuid.test(requestId)) {
+        return { success: false, error: 'Selecione um alerta identificado antes de resolver.' };
     }
-
-    // Mark any active attention requests as resolved
-    const { error: requestError } = await supabase
-        .from('attention_requests')
-        .update({
-            is_resolved: true,
-            resolved_by: auth.userId,
-            resolved_at: new Date().toISOString(),
-        })
-        .eq('patient_id', patientId)
-        .eq('is_resolved', false);
-
-    if (requestError) {
-        console.error('Error updating attention requests:', requestError);
-        // Don't fail the whole operation if just the request update fails
+    try {
+        // No fallback to patient-wide writes. Missing RPC or uncertain responses
+        // leave the alert visible; a retry of the same ID is idempotent in SQL.
+        const { data, error } = await createServiceRoleClient().rpc('resolve_attention_request', {
+            p_patient_id: patientId, p_request_id: requestId, p_actor_id: auth.userId,
+        });
+        if (error) throw new Error('Resolution failed');
+        if (data?.status === 'not_found') {
+            return { success: false, error: 'Alerta nao encontrado para este paciente. Atualize a fila.' };
+        }
+        if (!data || !['resolved', 'already_resolved'].includes(data.status)
+            || data.request_id !== requestId.toLowerCase()
+            || !Number.isSafeInteger(data.remaining_open) || data.remaining_open < 0) {
+            throw new Error('Unconfirmed resolution');
+        }
+        return { success: true, requestId: data.request_id, status: data.status, remainingOpen: data.remaining_open };
+    } catch {
+        return { success: false, error: 'Nao foi possivel confirmar a resolucao. Atualize a fila antes de tentar novamente.' };
     }
-
-    // Audit — resolving attention touches the clinical record
-    await log.audit({
-        actorId: auth.userId,
-        actorRole: auth.role || 'staff',
-        action: 'resolve_attention',
-        resourceType: 'patient',
-        resourceId: patientId,
-        patientId,
-    });
-
-    return { success: true };
 }
 
 import type { Message } from '@/lib/types';

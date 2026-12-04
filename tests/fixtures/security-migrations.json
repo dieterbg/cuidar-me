@@ -1,0 +1,11 @@
+[
+  "20261110090000_atomic_gamification.sql",
+  "20261110090100_atomic_store_redemptions.sql",
+  "20261110090200_whatsapp_delivery_safety.sql",
+  "20261110100000_protocol_rewards_and_tip_outbox.sql",
+  "20261110110000_incoming_queue_lifecycle.sql",
+  "20261117090000_legacy_emergency_priority.sql",
+  "20261119090000_selective_attention_resolution.sql",
+  "20261122090000_manual_whatsapp_attempts.sql",
+  "20261122090100_manual_whatsapp_cancellation.sql"
+]

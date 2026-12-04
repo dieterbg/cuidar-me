@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { StoreItem, STORE_CATALOG } from '@/lib/points-store';
 import { Transaction, purchaseStoreItem } from '@/ai/actions/store';
 import { cn } from '@/lib/utils';
@@ -27,15 +27,20 @@ export function PointsStore({ userId, initialBalance, initialTransactions }: Poi
     });
     const [copied, setCopied] = useState(false);
     const { toast } = useToast();
+    const purchaseKeys = useRef<Record<string, string>>({});
+    const purchasing = useRef(false);
 
     const handlePurchase = async (item: StoreItem) => {
-        if (balance < item.cost) return;
+        if (balance < item.cost || purchasing.current) return;
 
+        purchasing.current = true;
+        purchaseKeys.current[item.id] ||= crypto.randomUUID();
         setLoadingId(item.id);
         try {
-            const result = await purchaseStoreItem(userId, item.id);
+            const result = await purchaseStoreItem(userId, item.id, purchaseKeys.current[item.id]);
 
             if (result.success) {
+                delete purchaseKeys.current[item.id];
                 setBalance(result.newBalance);
 
                 const newTx: Transaction = {
@@ -75,6 +80,7 @@ export function PointsStore({ userId, initialBalance, initialTransactions }: Poi
                 variant: "destructive"
             });
         } finally {
+            purchasing.current = false;
             setLoadingId(null);
         }
     };

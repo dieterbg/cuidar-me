@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest",
     "test:ui": "vitest --ui",
-    "test:coverage": "vitest --coverage"
+    "test:coverage": "vitest --coverage",
+    "test:postgres": "node scripts/test-postgres-security.mjs",
+    "test:security-preflight": "node scripts/test-security-preflight.mjs"
   },
   "dependencies": {
     "@genkit-ai/google-genai": "^1.29.0",
@@ -62,6 +64,7 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.5.16",
     "@playwright/test": "^1.59.1",
     "@testing-library/dom": "^10.4.1",
     "@testing-library/jest-dom": "^6.9.1",
@@ -71,7 +74,7 @@
     "@types/react-dom": "^18",
     "@vitejs/plugin-react": "^5.1.1",
     "@vitest/ui": "^4.1.9",
-    "happy-dom": "^20.0.11",
+    "happy-dom": "^21.0.4",
     "postcss": "8.5.32",
     "tailwindcss": "3.4.1",
     "tsx": "^4.20.6",
@@ -80,6 +83,7 @@
   },
   "overrides": {
     "postcss": "8.5.32",
+    "vite": "7.3.8",
     "@opentelemetry/sdk-trace-node": {
       "@opentelemetry/propagator-jaeger": "2.9.0"
     }

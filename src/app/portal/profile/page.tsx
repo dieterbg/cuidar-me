@@ -1,4 +1,5 @@
 "use client";
+import { requestWhatsAppWelcome } from '@/lib/onboarding-status';
 
 import { useEffect, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -113,19 +114,15 @@ export default function PortalProfilePage() {
 
           // Initiate WhatsApp onboarding
           try {
-            fetch('/api/onboarding/initiate', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ patientId: updatedPatient.id }),
-            }).catch(err => console.error('Failed to initiate onboarding:', err));
-
+            const description = await requestWhatsAppWelcome(updatedPatient.id);
             toast({
-              title: "🏅 Perfil Completo! +50 pontos!",
-              description: "Enviamos uma mensagem no WhatsApp para começar sua jornada! 📱",
+              title: 'Perfil completo',
+              description,
               className: "bg-green-50 border-green-200 text-green-800"
             });
           } catch (error) {
-            console.error('Error initiating onboarding:', error);
+            toast({ title: 'Perfil salvo. WhatsApp pendente.',
+              description: error instanceof Error ? error.message : 'A clínica pode conferir as boas-vindas.' });
           }
         } else {
           toast({

@@ -19,7 +19,7 @@ vi.mock('@/ai/flows/extract-lab-results', () => ({
 }));
 
 vi.mock('@/lib/twilio', () => ({
-    sendWhatsappMessage: vi.fn().mockResolvedValue(true),
+    sendWhatsappMessage: vi.fn().mockResolvedValue('SM_synthetic'),
 }));
 
 vi.mock('@/lib/authz', () => ({
@@ -64,7 +64,7 @@ describe('processLabResultUpload security', () => {
             error: null,
         });
         mockFrom('lab_results', { data: { id: 'lab-1' }, error: null });
-        mockFrom('messages', { data: null, error: null });
+        mockFrom('messages', { data: { id: 'message-1' }, error: null });
 
         const result = await processLabResultUpload('p1', 'YWJj', 'whatsapp:+5599999999999');
 

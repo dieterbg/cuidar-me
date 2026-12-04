@@ -40,6 +40,23 @@ describe('PatientService', () => {
 
         expect(result).toBeNull();
         expect(mockSupabase.from).toHaveBeenCalledWith('patients');
-        expect(mockSupabase.ilike).toHaveBeenCalled();
+        expect(mockSupabase.ilike).not.toHaveBeenCalled();
+        expect(mockSupabase.limit).not.toHaveBeenCalled();
+    });
+
+    it('rejects ambiguous full-number matches instead of picking one patient', async () => {
+        mockSupabase.maybeSingle.mockResolvedValue({ data: null, error: { code: 'PGRST116' } });
+        await expect(findPatientByPhone(mockSupabase, '5511999999999')).rejects.toThrow('ambiguous');
+    });
+
+    it('keeps the area code in every generated candidate', async () => {
+        mockSupabase.maybeSingle.mockResolvedValue({ data: null, error: null });
+        await findPatientByPhone(mockSupabase, 'whatsapp:+5511987654321');
+        const candidates = mockSupabase.in.mock.calls[0][1] as string[];
+        expect(candidates.every(value => {
+            const digits = value.replace(/\D/g, '');
+            return digits.startsWith('5511') || digits.startsWith('11');
+        })).toBe(true);
+        expect(mockSupabase.ilike).not.toHaveBeenCalled();
     });
 });

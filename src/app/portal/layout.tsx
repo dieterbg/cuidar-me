@@ -33,6 +33,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { getLevelName } from '@/lib/level-system';
+import { SementeWhatsAppPreference } from '@/components/semente-whatsapp-preference';
+import { WhatsAppWelcomeStatus } from '@/components/whatsapp-welcome-status';
 
 export default function PortalLayout({ children }: { children: React.ReactNode }) {
   const { user, profile, signOut, loading: authLoading } = useAuth();
@@ -581,7 +583,15 @@ export default function PortalLayout({ children }: { children: React.ReactNode }
         </header>
 
         <div className="flex-1 overflow-y-auto scroll-smooth">
+          {patient && (pathname === '/portal/welcome' || pathname === '/portal/profile') && (
+            <WhatsAppWelcomeStatus key={patient.id} patientId={patient.id}
+              canStart={patient.status === 'active' && !!(patient.birthDate && patient.gender && patient.goal && patient.height)} />
+          )}
           {children}
+          {patient?.subscription?.plan === 'freemium' && (
+            <SementeWhatsAppPreference key={patient.id} pathname={pathname}
+              showPreference={pathname === '/portal/welcome' || pathname === '/portal/profile'} />
+          )}
         </div>
       </main>
     </div>

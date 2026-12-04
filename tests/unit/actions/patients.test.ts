@@ -61,6 +61,7 @@ describe('Server Action: Patients', () => {
             data: { user: { id: 'user-1' } },
         });
         sb.mockFrom('profiles', { data: { role: 'admin' }, error: null });
+        adminSb.mockFrom('attention_requests', { data: [], error: null, count: 0 });
     });
 
     // =================================================================
@@ -76,6 +77,7 @@ describe('Server Action: Patients', () => {
                     { id: 'p2', full_name: 'João' },
                 ],
                 error: null,
+                count: 2,
             });
 
             const result = await getPatients();
@@ -83,12 +85,11 @@ describe('Server Action: Patients', () => {
             expect(result[0].id).toBe('p1');
         });
 
-        it('PAT-02: retorna array vazio se erro', async () => {
+        it('PAT-02: falha explicitamente em vez de retornar fila vazia se erro', async () => {
             mockFrom('profiles', { data: { role: 'admin' }, error: null });
             adminMockFrom('patients', { data: null, error: { message: 'DB error' } });
 
-            const result = await getPatients();
-            expect(result).toEqual([]);
+            await expect(getPatients()).rejects.toThrow('Nao foi possivel carregar a fila completa');
         });
     });
 
@@ -146,8 +147,8 @@ describe('Server Action: Patients', () => {
         it('PAT-06: cria paciente com campos corretos', async () => {
             // Admin mock for user verification
             adminMockFrom('profiles', { data: { id: 'user-1', role: 'paciente' }, error: null });
-            adminMockFrom('patients', { data: null, error: { code: 'PGRST116', message: 'not found' } });
-            mockFrom('patients', { data: { id: 'new-p1' }, error: null });
+            adminMockFrom('patients', { data: { id: 'new-p1' }, error: null });
+            mockContainer.adminSupabase.from('patients').maybeSingle.mockResolvedValueOnce({ data: null, error: null });
 
             const result = await createPatientRecord({
                 fullName: 'Ana Souza',
@@ -158,6 +159,48 @@ describe('Server Action: Patients', () => {
 
             expect(result.success).toBe(true);
             expect(result.patientId).toBe('new-p1');
+        });
+
+        it('denies self-linking to a legacy patient without phone ownership proof', async () => {
+            mockFrom('profiles', { data: { role: 'paciente' }, error: null });
+            adminMockFrom('profiles', { data: { id: 'user-1' }, error: null });
+            adminMockFrom('patients', { data: { id: 'legacy', user_id: null }, error: null });
+            const result = await createPatientRecord({ userId: 'user-1', whatsappNumber: 'whatsapp:+5511999999999' });
+            expect(result.success).toBe(false);
+            expect(mockContainer.adminSupabase.from('patients').update).not.toHaveBeenCalled();
+        });
+
+        it('conditions staff reconciliation on the record still being unlinked', async () => {
+            adminMockFrom('profiles', { data: { id: 'user-1' }, error: null });
+            const chain = mockContainer.adminSupabase.from('patients');
+            chain.maybeSingle.mockResolvedValueOnce({ data: { id: 'legacy', user_id: null }, error: null })
+                .mockResolvedValueOnce({ data: null, error: null });
+            const result = await createPatientRecord({ userId: 'user-1', whatsappNumber: 'whatsapp:+5511999999999' });
+            expect(result.success).toBe(false);
+            expect(chain.is).toHaveBeenCalledWith('user_id', null);
+        });
+
+        it.each(['premium', 'vip'])('reads the consumed invite on the server for a new %s patient', async plan => {
+            mockFrom('profiles', { data: { role: 'paciente' }, error: null });
+            adminMockFrom('profiles', { data: { id: 'user-1' }, error: null });
+            adminMockFrom('patients', { data: { id: 'new-p1' }, error: null });
+            const chain = mockContainer.adminSupabase.from('patients');
+            chain.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+            adminMockFrom('invite_tokens', { data: { plan }, error: null });
+            const result = await createPatientRecord({ userId: 'user-1', whatsappNumber: 'whatsapp:+5511999999999' });
+            expect(result.success).toBe(true);
+            expect(chain.insert).toHaveBeenCalledWith(expect.objectContaining({ user_id: 'user-1', plan }));
+        });
+
+        it('does not trust a paid plan supplied by the browser', async () => {
+            mockFrom('profiles', { data: { role: 'paciente' }, error: null });
+            adminMockFrom('profiles', { data: { id: 'user-1' }, error: null });
+            adminMockFrom('patients', { data: { id: 'new-p1' }, error: null });
+            const chain = mockContainer.adminSupabase.from('patients');
+            chain.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+            adminMockFrom('invite_tokens', { data: null, error: null });
+            await createPatientRecord({ userId: 'user-1', whatsappNumber: 'whatsapp:+5511999999999', subscription: { plan: 'vip', priority: 1 } });
+            expect(chain.insert).toHaveBeenCalledWith(expect.objectContaining({ plan: 'freemium' }));
         });
     });
 

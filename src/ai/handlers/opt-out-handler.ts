@@ -1,8 +1,9 @@
-'use server';
+// Internal handler; do not expose a separate Server Action for channel consent.
 
 import { SupabaseClient } from '@supabase/supabase-js';
 import { sendWhatsappMessage } from '@/lib/twilio';
 import { loggers } from '@/lib/logger';
+import { normalizeBrazilianNumber } from '@/lib/utils';
 
 const log = loggers.ai;
 
@@ -15,36 +16,37 @@ export async function handleOptOut(
     supabase: SupabaseClient
 ): Promise<{ success: boolean }> {
     try {
-        console.log(`[OptOutHandler] Processing opt-out for patient ${patient.id}`);
+        console.log('[OptOutHandler] Processing channel opt-out');
 
         // 1. Atualizar status do paciente
-        const { error: updateError } = await supabase
-            .from('patients')
-            .update({
-                status: 'pending', // Volta para pendente/inativo
-                needs_attention: true, // Avisar equipe que houve opt-out
-            })
-            .eq('id', patient.id);
+        const { error: updateError } = await supabase.rpc('opt_out_whatsapp', {
+            p_patient_id: patient?.id ?? null,
+            p_recipient: normalizeBrazilianNumber(whatsappNumber),
+        });
 
         if (updateError) throw updateError;
 
         // 2. Registrar o motivo no histórico
-        await supabase.from('attention_requests').insert({
+        const { error: attentionError } = patient ? await supabase.from('attention_requests').insert({
             patient_id: patient.id,
             reason: 'O paciente solicitou a interrupção das mensagens (SAIR).',
-            priority: 1, // Alta prioridade para revisão humana
-        });
+            trigger_message: 'Solicitação de saída pelo WhatsApp.',
+            ai_summary: 'A autorização de envio pelo WhatsApp foi revogada.',
+            ai_suggested_reply: 'Verificar as preferências de contato caso o paciente solicite reativação.',
+            priority: 1, // Revisao administrativa; 3 e a maior prioridade da fila clinica.
+        }) : { error: null };
 
         // 3. Enviar confirmação de despedida
-        const goodbyeMsg = "Entendido. Você não receberá mais minhas mensagens diárias. 🛑\n\nCaso queira voltar a participar, entre em contato com nossa equipe pela plataforma web.\n\nAté logo!";
-        await sendWhatsappMessage(whatsappNumber, goodbyeMsg);
+        const goodbyeMsg = 'Entendido. Os envios automaticos por WhatsApp foram interrompidos. Para voltar a receber mensagens, entre em contato com nossa equipe pela plataforma web.';
+        const sent = await sendWhatsappMessage(whatsappNumber, goodbyeMsg, { purpose: 'opt_out_confirmation' });
+        if (!patient) return { success: !!sent };
 
         // 4. Salvar no histórico de mensagens
-        await supabase.from('messages').insert({
+        const { error: historyError } = sent ? await supabase.from('messages').insert({
             patient_id: patient.id,
             sender: 'me',
             text: goodbyeMsg,
-        });
+        }) : { error: null };
 
         // 5. Business event + audit (LGPD: opt-out é evento importante)
         await log.business({ eventType: 'opt_out', patientId: patient.id });
@@ -58,10 +60,10 @@ export async function handleOptOut(
             metadata: { method: 'whatsapp_keyword' },
         });
 
-        return { success: true };
+        return { success: !!sent && !attentionError && !historyError };
 
-    } catch (error: any) {
-        console.error('[OptOutHandler] Error processing opt-out:', error);
+    } catch {
+        log.error('[OptOutHandler] Error processing opt-out', { patientId: patient?.id });
         return { success: false };
     }
 }

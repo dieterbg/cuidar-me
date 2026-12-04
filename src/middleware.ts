@@ -2,6 +2,9 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { getProfileRole, STAFF_ROLES } from '@/lib/profile-role';
 import { createMiddlewareClient } from '@/lib/supabase-middleware';
 
+const SEMENTE_PLAN_PATH = '/portal/plans';
+const SEMENTE_INVITE_COOKIE = 'semente_premium_invite';
+
 const routeRoles = new Map<string, readonly string[] | null>([
     ['dashboard', null],
     ['portal', ['paciente']],
@@ -56,11 +59,22 @@ export async function middleware(request: NextRequest) {
     const { data: { user }, error } = await supabase.auth.getUser();
     if (error || !user || user.is_anonymous) {
         const login = section === 'portal' || section === 'dashboard' ? '/paciente' : '/profissional';
-        return redirect(`${login}?redirected=true`);
+        const response = redirect(`${login}?redirected=true`);
+        if (pathname === SEMENTE_PLAN_PATH && searchParams.get('origem') === 'semente') {
+            response.cookies.set(SEMENTE_INVITE_COOKIE, '1', {
+                httpOnly: true, sameSite: 'lax', secure: request.nextUrl.protocol === 'https:', path: '/', maxAge: 3600,
+            });
+        }
+        return response;
     }
 
     const role = await getProfileRole(supabase, user.id);
     const home = homeForRole(role);
+    if (pathname === '/dashboard' && role === 'paciente' && request.cookies.get(SEMENTE_INVITE_COOKIE)?.value === '1') {
+        const response = redirect(`${SEMENTE_PLAN_PATH}?origem=semente`);
+        response.cookies.delete(SEMENTE_INVITE_COOKIE);
+        return response;
+    }
     const roles = /^\/patient\/[^/]+\/access-log(?:\/|$)/.test(pathname) ? ['admin'] : allowedRoles;
 
     if ((roles && (!role || !roles.includes(role))) ||

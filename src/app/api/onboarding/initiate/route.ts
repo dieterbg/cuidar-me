@@ -1,218 +1,79 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { createServiceRoleClient, getCurrentUser } from '@/lib/supabase-server-utils';
 import { createClient } from '@/lib/supabase-server';
-import { getStepMessage } from '@/ai/onboarding';
-import type { OnboardingStep } from '@/ai/onboarding';
-import { addMessageRecord } from '@/lib/message-store';
+import { getStepMessage, getWelcomeTemplateSid } from '@/ai/onboarding';
+import { STAFF_ROLES } from '@/lib/profile-role';
 
-/**
- * API Route: POST /api/onboarding/initiate
- * Inicia o onboarding WhatsApp para um paciente
- * Requer: usuário autenticado (staff) ou CRON_SECRET header
- */
+const patientIdSchema = z.string().uuid();
+
+function reply(body: object, status = 200) {
+    return NextResponse.json(body, { status, headers: { 'Cache-Control': 'private, no-store' } });
+}
+
+async function authorize(request: NextRequest) {
+    const secret = process.env.CRON_SECRET;
+    if (secret && request.headers.get('x-cron-secret') === secret) return { isStaff: true };
+    const user = await getCurrentUser();
+    if (!user || user.is_anonymous) return null;
+    const { data: profile } = await createClient().from('profiles').select('role').eq('id', user.id).maybeSingle();
+    return { isStaff: STAFF_ROLES.some(role => role === profile?.role), userId: user.id };
+}
+
+async function loadPatient(request: NextRequest, value: unknown) {
+    const actor = await authorize(request);
+    if (!actor) return { response: reply({ success: false, error: 'Acesso restrito.' }, 401) };
+    const id = patientIdSchema.safeParse(value);
+    if (!id.success) return { response: reply({ success: false, error: 'Paciente inválido.' }, 400) };
+
+    const supabase = createServiceRoleClient();
+    let query = supabase.from('patients').select('id,full_name,plan').eq('id', id.data);
+    if (!actor.isStaff) query = query.eq('user_id', actor.userId);
+    const { data: patient, error } = await query.maybeSingle();
+    if (error) return { response: reply({ success: false, error: 'Não foi possível consultar o cadastro.' }, 503) };
+    if (!patient) return { response: reply({ success: false, error: 'Paciente não encontrado.' }, 404) };
+    return { supabase, patient };
+}
+
 export async function POST(request: NextRequest) {
+    const body = await request.json().catch(() => null);
     try {
-        // Lê o body uma única vez (stream não pode ser relido)
-        const { patientId } = await request.json();
-
-        // Verificar autenticação — permite cron interno OU staff autenticado
-        const cronSecret = request.headers.get('x-cron-secret');
-        const isValidCron = cronSecret && cronSecret === process.env.CRON_SECRET;
-
-        if (!isValidCron) {
-            const user = await getCurrentUser();
-            if (!user) {
-                return NextResponse.json(
-                    { success: false, error: 'Unauthorized' },
-                    { status: 401 }
-                );
-            }
-
-            // MEDIUM-5 fix: verificar role do caller para autorizar acesso a patientId arbitrário
-            const supabaseUser = createClient();
-            const { data: profile } = await supabaseUser
-                .from('profiles')
-                .select('role')
-                .eq('id', user.id)
-                .single();
-
-            const STAFF_ROLES = ['admin', 'equipe_saude', 'assistente'];
-            const callerIsStaff = !!(profile && STAFF_ROLES.includes(profile.role));
-
-            // Se não é staff, verifica que o patientId pertence ao próprio usuário
-            if (!callerIsStaff) {
-                const supabaseAdmin = createServiceRoleClient();
-                const { data: ownPatient } = await supabaseAdmin
-                    .from('patients')
-                    .select('id')
-                    .eq('id', patientId)
-                    .eq('user_id', user.id)
-                    .single();
-
-                if (!ownPatient) {
-                    return NextResponse.json(
-                        { success: false, error: 'Acesso negado — você só pode iniciar seu próprio onboarding' },
-                        { status: 403 }
-                    );
-                }
-            }
+        const scope = await loadPatient(request, body?.patientId);
+        if (scope.response) return scope.response;
+        const { supabase, patient } = scope;
+        if (!getWelcomeTemplateSid()) {
+            return reply({ success: false, error: 'O WhatsApp da clínica ainda está indisponível para novas boas-vindas.' }, 503);
         }
 
-        if (!patientId) {
-            return NextResponse.json(
-                { success: false, error: 'Patient ID required' },
-                { status: 400 }
-            );
-        }
-
-        const supabase = createServiceRoleClient();
-
-
-        // 1. Buscar dados do paciente
-        const { data: patient, error: patientError } = await supabase
-            .from('patients')
-            .select('full_name, whatsapp_number, plan, status')
-            .eq('id', patientId)
-            .single();
-
-        if (patientError || !patient) {
-
-            return NextResponse.json(
-                { success: false, error: 'Patient not found' },
-                { status: 404 }
-            );
-        }
-
-
-        // Verificar se já tem onboarding
-
-        const { data: existingOnboarding, error: onboardingError } = await supabase
-            .from('onboarding_states')
-            .select('id, completed_at, created_at')
-            .eq('patient_id', patientId)
-            .maybeSingle();
-
-        // 2. Verificar se foi INICIADO recentemente (trava de segurança de 10 segundos)
-        const isAdmin = !isValidCron; // Se não é cron, é um usuário (admin/equipe)
-
-        if (existingOnboarding && !isAdmin) {
-            // Travas para solicitações automáticas (cron/etc)
-            const createdAt = new Date(existingOnboarding.created_at).getTime();
-            const now = new Date().getTime();
-            const tenSeconds = 10 * 1000;
-
-            if (now - createdAt < tenSeconds) {
-                console.log(`[POST /api/onboarding/initiate] Onboarding initiated too recently for ${patientId}. Skipping.`);
-                return NextResponse.json({
-                    success: false,
-                    error: 'Onboarding já enviado recentemente. Aguarde 10 segundos.',
-                    skipped: true
-                });
-            }
-        }
-
-        // Apagar qualquer estado de onboarding anterior para este paciente
-        // Isso permite re-onboarding de pacientes que cancelaram anteriormente ou foram resetados.
-        const { error: deleteError } = await supabase
-            .from('onboarding_states')
-            .delete()
-            .eq('patient_id', patientId);
-
-        if (deleteError) {
-            console.error('[POST /api/onboarding/initiate] Error resetting onboarding state:', deleteError);
-        }
-
-        // Criar um novo estado de onboarding limpo
-        const initialStep: OnboardingStep = 'welcome';
-        const { error: createError } = await supabase
-            .from('onboarding_states')
-            .insert({
-                patient_id: patientId,
-                step: initialStep,
-                plan: patient.plan,
-                data: {},
-                created_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-            });
-
-        if (createError) {
-            console.error('[POST /api/onboarding/initiate] Error creating onboarding state:', createError);
-            return NextResponse.json(
-                { success: false, error: 'Failed to create onboarding state' },
-                { status: 500 }
-            );
-        }
-
-        // 3. Gerar mensagem
-        // Se houver template, o histórico deve refletir a mensagem curta (realidade do WhatsApp)
-        const hasTemplate = !!process.env.TWILIO_WELCOME_TEMPLATE_SID;
-
-        let welcomeMessage = '';
-        try {
-            welcomeMessage = getStepMessage(
-                initialStep,
-                patient.plan as 'freemium' | 'premium' | 'vip',
-                {},
-                patient.full_name,
-                !hasTemplate // se não tem template, envia mensagem completa. se tem, histórico = mensagem curta
-            );
-        } catch (e: any) {
-            // Fallback for onboarding.ts v1 (without plan/data args)
-            welcomeMessage = (getStepMessage as any)(initialStep, patient.full_name);
-        }
-
-
-        // 4. Enviar via WhatsApp
-        if (!patient.whatsapp_number) {
-            return NextResponse.json({
-                success: false,
-                error: 'WhatsApp number not registered',
-            });
-        }
-
-        const { sendWhatsappMessage } = await import('@/lib/twilio');
-
-        // Suporte para Template (Content API) - Reativado
-        const contentSid = process.env.TWILIO_WELCOME_TEMPLATE_SID;
-        const planEmoji = patient.plan === 'vip' ? '⭐' : patient.plan === 'premium' ? '💎' : '🌱';
-        const planName = patient.plan === 'vip' ? 'VIP' : patient.plan === 'premium' ? 'Premium' : 'Freemium';
-
-        const sent = await sendWhatsappMessage(
-            patient.whatsapp_number,
-            welcomeMessage,
-            {
-                contentSid,
-                contentVariables: {
-                    "1": patient.full_name,
-                    "2": planEmoji,
-                    "3": planName
-                }
-            }
-        );
-
-        if (!sent) {
-            return NextResponse.json(
-                { success: false, error: 'Failed to send WhatsApp message' },
-                { status: 500 }
-            );
-        }
-
-        // 5. Registrar mensagem no histórico para evitar duplicidade de boas-vindas
-        await addMessageRecord(patientId, {
-            sender: 'system',
-            text: welcomeMessage
-        }, supabase);
-
-        return NextResponse.json({
-            success: true,
-            message: 'WhatsApp onboarding initiated successfully',
+        const { data, error } = await supabase.rpc('enqueue_patient_welcome', {
+            p_patient_id: patient.id,
+            p_content: getStepMessage('welcome', patient.plan, {}, patient.full_name),
         });
-    } catch (error: any) {
+        if (error || !data?.state) return reply({ success: false, error: 'Não foi possível agendar as boas-vindas.' }, 503);
+        if (data.state === 'ineligible') return reply({ success: false, state: data.state, error: 'O cadastro precisa estar ativo e autorizado a receber WhatsApp.' }, 409);
+        if (data.state === 'review') return reply({ success: false, state: data.state, error: 'A clínica precisa conferir o envio anterior.' }, 409);
+        return reply({ success: true, state: data.state }, data.state === 'pending' ? 202 : 200);
+    } catch {
+        return reply({ success: false, error: 'Não foi possível agendar as boas-vindas.' }, 503);
+    }
+}
 
-        console.error('[POST /api/onboarding/initiate] Error:', error);
-        return NextResponse.json(
-            { success: false, error: error.message || 'Unexpected error' },
-            { status: 500 }
-        );
+export async function GET(request: NextRequest) {
+    try {
+        const scope = await loadPatient(request, request.nextUrl.searchParams.get('patientId'));
+        if (scope.response) return scope.response;
+        const { supabase, patient } = scope;
+        const { data, error } = await supabase.from('onboarding_states').select('welcome_message_id,completed_at')
+            .eq('patient_id', patient.id).maybeSingle();
+        if (error) throw error;
+        if (!data) return reply({ state: 'not_started' });
+        if (!data.welcome_message_id) return reply({ state: data.completed_at ? 'completed' : 'review' });
+
+        const { data: message, error: messageError } = await supabase.from('scheduled_messages').select('delivery_state')
+            .eq('id', data.welcome_message_id).eq('patient_id', patient.id).maybeSingle();
+        if (messageError) throw messageError;
+        return reply({ state: message?.delivery_state ?? 'review', onboardingCompleted: !!data.completed_at });
+    } catch {
+        return reply({ error: 'Não foi possível consultar as boas-vindas.' }, 503);
     }
 }

@@ -18,7 +18,8 @@ export async function applyGamificationPoints(
     supabase: any,
     userId: string,
     perspectiveKey: Perspective,
-    basePoints: number
+    basePoints: number,
+    guardedState?: { expected: any; updated: any }
 ): Promise<GamificationResult> {
     console.log(`[GAMIFICATION] applyGamificationPoints for user ${userId} perspective ${perspectiveKey} basePoints ${basePoints}`);
 
@@ -35,6 +36,8 @@ export async function applyGamificationPoints(
     }
 
     const patient = patientData as any;
+    const expected = guardedState ? guardedState.expected : structuredClone(patient.gamification);
+    patient.gamification = structuredClone(guardedState ? guardedState.updated : patient.gamification);
     let pointsEarned = basePoints;
     let message = `Ação registrada! +${pointsEarned} pontos`;
 
@@ -84,20 +87,16 @@ export async function applyGamificationPoints(
     }
 
     // 4. Salvar no banco
-    const { error: updateError } = await supabase
-        .from('patients')
-        .update({
-            gamification: patient.gamification,
-            total_points: patient.gamification.totalPoints,
-            level: patient.gamification.level,
-            last_checkin_type: null, // Resetar contexto de check-in
-            last_checkin_at: null    // Resetar contexto de check-in
-        })
-        .eq('user_id', userId);
+    const { data: committed, error: updateError } = await supabase.rpc('commit_patient_gamification', {
+        p_patient_id: patient.id,
+        p_expected: expected ?? null,
+        p_updated: patient.gamification,
+        p_clear_checkin: true,
+    });
 
-    if (updateError) {
+    if (updateError || committed !== true) {
         console.error('Error updating gamification:', updateError);
-        return { success: false, message: 'Erro ao salvar progresso.', pointsEarned: 0 };
+        return { success: false, message: 'Nao foi possivel confirmar os pontos. Atualize e tente novamente.', pointsEarned: 0 };
     }
 
     // 5. Verificar Badges
@@ -124,6 +123,10 @@ export async function applyQuickAction(
     type: 'hydration' | 'mood',
     perspectiveOverride?: Perspective
 ): Promise<GamificationResult> {
+    if (!['hydration', 'mood'].includes(type) || (perspectiveOverride !== undefined &&
+        !['alimentacao', 'movimento', 'hidratacao', 'disciplina', 'bemEstar'].includes(perspectiveOverride))) {
+        return { success: false, message: 'Acao invalida.', pointsEarned: 0 };
+    }
     // Buscar rapidamente os bounds de rate limit no paciente
     const { data: patientData, error: fetchError } = await supabase
         .from('patients')
@@ -133,7 +136,8 @@ export async function applyQuickAction(
 
     if (fetchError || !patientData) return { success: false, message: 'Erro ao identificar paciente.', pointsEarned: 0 };
 
-    const gamification = (patientData.gamification as any) || { lastActionLogs: {}, dailyActionCounts: {} };
+    const expected = structuredClone(patientData.gamification);
+    const gamification = structuredClone(patientData.gamification as any) || { lastActionLogs: {}, dailyActionCounts: {} };
     if (!gamification.lastActionLogs) gamification.lastActionLogs = {};
     if (!gamification.dailyActionCounts) gamification.dailyActionCounts = {};
 
@@ -168,9 +172,6 @@ export async function applyQuickAction(
     gamification.lastActionLogs[perspectiveKey] = now;
     gamification.dailyActionCounts[todayKey][perspectiveKey] = todayCount + 1;
 
-    // Atualizar dados de anti-cheat antes de dar os pontos (para prevenir concorrência leve na UI)
-    await supabase.from('patients').update({ gamification }).eq('user_id', userId);
-
-    // Chamar a função interna de premiação
-    return await applyGamificationPoints(supabase, userId, perspectiveKey, basePoints);
+    // Cooldown and points are committed together; a competing update fails closed.
+    return await applyGamificationPoints(supabase, userId, perspectiveKey, basePoints, { expected, updated: gamification });
 }

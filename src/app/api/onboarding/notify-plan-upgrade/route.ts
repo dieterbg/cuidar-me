@@ -94,7 +94,7 @@ export async function POST(request: NextRequest) {
         messageParts.push(``);
         messageParts.push(`Seu plano foi atualizado para *${planLabel}* e o protocolo *${protocolName}* foi iniciado hoje.`);
         messageParts.push(``);
-        messageParts.push(`A partir de amanhã cedo você começará a receber seus check-ins diários aqui pelo WhatsApp.`);
+        messageParts.push('Voce recebera acompanhamento semanal conforme seu protocolo, com ate quatro contatos automaticos em sete dias.');
         messageParts.push(``);
         messageParts.push(`Qualquer dúvida, é só responder esta mensagem. 💪`);
 
@@ -122,6 +122,7 @@ export async function POST(request: NextRequest) {
         // Enviar via WhatsApp
         const sent = await sendWhatsappMessage(patient.whatsapp_number, message, {
             contentSid,
+            purpose: 'proactive',
             contentVariables,
         });
 

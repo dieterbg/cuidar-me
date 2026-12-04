@@ -1,7 +1,8 @@
 'use server';
 
 import { createAdminClient } from '@/lib/supabase-admin';
-import { requirePatientOwnerOrStaff } from '@/lib/authz';
+import { authErrorMessage, requirePatientOwnerOrStaff } from '@/lib/authz';
+import { CLINICAL_SUMMARY_LIMITS } from '@/lib/clinical-ai-input';
 import { generateClinicalSummary } from '@/ai/flows/generate-clinical-summary';
 import { transformPatientFromSupabase } from '@/lib/supabase-transforms';
 
@@ -21,7 +22,7 @@ export async function getClinicalSummaryAction(patientId: string): Promise<{ suc
       .single();
 
     if (patientError || !patientData) {
-      console.error('Error fetching patient data for clinical summary:', patientError);
+      console.error('Error fetching patient data for clinical summary');
       return { success: false, error: 'Paciente não encontrado.' };
     }
 
@@ -31,7 +32,7 @@ export async function getClinicalSummaryAction(patientId: string): Promise<{ suc
       .select('*')
       .eq('patient_id', patientId)
       .order('date', { ascending: false })
-      .limit(10);
+      .limit(CLINICAL_SUMMARY_LIMITS.metrics);
 
     // 4. Fetch messages (last 30 entries)
     const { data: messagesData } = await supabase
@@ -39,7 +40,7 @@ export async function getClinicalSummaryAction(patientId: string): Promise<{ suc
       .select('*')
       .eq('patient_id', patientId)
       .order('created_at', { ascending: false })
-      .limit(30);
+      .limit(CLINICAL_SUMMARY_LIMITS.recentMessages);
 
     // 5. Fetch attention requests (last 5 entries)
     const { data: attentionRequestsData } = await supabase
@@ -47,7 +48,7 @@ export async function getClinicalSummaryAction(patientId: string): Promise<{ suc
       .select('*')
       .eq('patient_id', patientId)
       .order('created_at', { ascending: false })
-      .limit(5);
+      .limit(CLINICAL_SUMMARY_LIMITS.attentionRequests);
 
     const patient = transformPatientFromSupabase(patientData);
     if (patientData.patient_protocols && patientData.patient_protocols.length > 0) {
@@ -97,11 +98,12 @@ export async function getClinicalSummaryAction(patientId: string): Promise<{ suc
       summary: result.summary,
     };
 
-  } catch (error: any) {
-    console.error('Error in getClinicalSummaryAction:', error);
+  } catch (error: unknown) {
+    // SDK/validation errors can embed clinical input; expose only known authorization errors.
+    console.error('Clinical summary unavailable');
     return {
       success: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: authErrorMessage(error),
     };
   }
 }

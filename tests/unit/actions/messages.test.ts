@@ -13,7 +13,7 @@ vi.mock('@/lib/supabase-server-utils', () => ({
 }));
 
 vi.mock('@/lib/twilio', () => ({
-    sendWhatsappMessage: vi.fn().mockResolvedValue(true),
+    sendWhatsappMessage: vi.fn().mockResolvedValue('SM-test-accepted'),
 }));
 
 vi.mock('@/lib/authz', () => ({
@@ -91,23 +91,34 @@ describe('Server Action: Messages', () => {
     // MSG-02: addMessageAndSendWhatsapp envia + salva
     // =================================================================
     describe('addMessageAndSendWhatsapp', () => {
+        const patientId = '10000000-0000-4000-8000-000000000001';
+        const attemptId = '20000000-0000-4000-8000-000000000001';
+        beforeEach(() => {
+            mockContainer.supabase.rpc.mockImplementation(async (name: string) => ({ data: name === 'claim_manual_whatsapp_attempt'
+                ? { status: 'claimed', attempt_id: attemptId, recipient: 'whatsapp:+5511999990000' }
+                : { state: 'completed', attempt_id: attemptId, provider_sid: 'SM-test-accepted',
+                    history_id: '40000000-0000-4000-8000-000000000001', summary_state: 'saved' }, error: null }));
+            mockFrom('patients', { data: { id: patientId, whatsapp_number: '11999990000' }, error: null });
+            mockFrom('messages', { data: { id: 'message-1', created_at: '2026-11-19T10:00:00Z' }, error: null });
+            mockFrom('audit_logs', { data: { id: 'audit-1' }, error: null });
+        });
         it('MSG-02: envia via Twilio e salva no banco', async () => {
-            mockFrom('messages', { data: null, error: null });
-            mockFrom('patients', { data: null, error: null });
-
-            const result = await addMessageAndSendWhatsapp('p1', 'whatsapp:+5511999', 'Olá!');
+            const result = await addMessageAndSendWhatsapp(patientId, 'whatsapp:+5511999', 'Olá!', attemptId);
 
             expect(result.success).toBe(true);
-            expect(sendWhatsappMessage).toHaveBeenCalledWith('whatsapp:+5511999', 'Olá!');
+            expect(sendWhatsappMessage).toHaveBeenCalledWith('whatsapp:+5511999990000', 'Olá!', { purpose: 'reply', manualAttemptId: attemptId });
         });
 
         it('falha se Twilio retorna false', async () => {
             (sendWhatsappMessage as any).mockResolvedValueOnce(false);
+            mockContainer.supabase.rpc.mockResolvedValueOnce({ data: { status: 'claimed', attempt_id: attemptId, recipient: 'whatsapp:+5511999990000' }, error: null })
+                .mockResolvedValueOnce({ data: { state: 'reserved', attempt_id: attemptId }, error: null });
 
-            const result = await addMessageAndSendWhatsapp('p1', 'whatsapp:+5511999', 'Olá');
+            const result = await addMessageAndSendWhatsapp(patientId, 'whatsapp:+5511999', 'Olá', attemptId);
 
             expect(result.success).toBe(false);
-            expect(result.error).toContain('Twilio');
+            expect(result.dispatchStatus).toBe('unconfirmed');
+            expect(result.requiresReconciliation).toBe(true);
         });
 
         it('bloqueia envio se usuário não for staff', async () => {

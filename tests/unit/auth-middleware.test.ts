@@ -108,6 +108,23 @@ describe('rotas protegidas com Supabase', () => {
         expect(response.headers.get('location')).toBe(origin + '/dashboard');
     });
 
+    it('retoma o convite do Semente depois do login, com destino interno fixo', async () => {
+        const loggedOut = await middleware(makeRequest('/portal/plans?origem=semente'));
+        expect(loggedOut.headers.get('location')).toBe(origin + '/paciente?redirected=true');
+        const cookie = loggedOut.cookies.get('semente_premium_invite');
+        expect(cookie).toMatchObject({ value: '1', httpOnly: true, secure: true, sameSite: 'lax' });
+
+        setProfile('paciente');
+        const request = makeRequest('/dashboard');
+        request.cookies.set('semente_premium_invite', cookie!.value);
+        const loggedIn = await middleware(request);
+        expect(loggedIn.headers.get('location')).toBe(origin + '/portal/plans?origem=semente');
+        expect(loggedIn.cookies.get('semente_premium_invite')?.value).toBe('');
+
+        setProfile('assistente');
+        expect((await middleware(request)).headers.get('location')).toBe(origin + '/overview');
+    });
+
     it('mantém os cookies atualizados após redirecionar para a área do perfil', async () => {
         setProfile('paciente');
         mocks.getUser.mockImplementation(async () => {

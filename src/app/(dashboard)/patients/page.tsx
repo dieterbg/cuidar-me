@@ -14,6 +14,7 @@ import { useAuth } from '@/hooks/use-auth';
 import type { Patient, PatientPlan } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import { getPatients } from '@/ai/actions/patients';
+import { compareAttentionPatients, isInAttentionQueue } from '@/lib/attention-priority';
 import { seedDatabase } from '@/ai/seed-database';
 import { useToast } from '@/hooks/use-toast';
 import { Badge } from '@/components/ui/badge';
@@ -46,19 +47,10 @@ import {
 } from "@/components/ui/select"
 
 
-// Classifica o tipo de alerta pelo texto do motivo (heurística client-side)
-function classifyUrgency(reason?: string | null): 'emergency' | 'question' | 'disengaged' {
-  if (!reason) return 'disengaged';
-  const r = reason.toLowerCase();
-  if (/dor|falta de ar|tont|desmaio|crise|emergên|urgente|socorro|pior|mal/.test(r)) return 'emergency';
-  if (/pergunt|dúvid|como|posso|quando|precis|explica|saber|entend/.test(r)) return 'question';
-  return 'disengaged';
-}
-
-const urgencyConfig = {
-  emergency:  { label: '🔴 Emergência',  className: 'bg-red-100 text-red-700 border border-red-200' },
-  question:   { label: '🟡 Pergunta',    className: 'bg-yellow-100 text-yellow-700 border border-yellow-200' },
-  disengaged: { label: '🟠 Desengajado', className: 'bg-orange-100 text-orange-700 border border-orange-200' },
+const attentionPriorityConfig = {
+  3: { label: 'Prioridade alta', className: 'bg-red-100 text-red-700 border border-red-200' },
+  2: { label: 'Prioridade intermediária', className: 'bg-yellow-100 text-yellow-800 border border-yellow-200' },
+  1: { label: 'Prioridade padrão', className: 'bg-neutral-100 text-neutral-700 border border-neutral-200' },
 } as const;
 
 const riskLevelConfig: { [key in Patient['riskLevel'] & string]: { icon: React.ElementType, color: string, label: string, bg: string } } = {
@@ -152,6 +144,8 @@ export default function PatientsListPage() {
   const router = useRouter();
   const { toast } = useToast();
   const [isLoadingPatients, setIsLoadingPatients] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [refreshSequence, setRefreshSequence] = useState(0);
   const [isSeeding, startSeedingTransition] = useTransition();
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -167,46 +161,49 @@ export default function PatientsListPage() {
   const [isCopied, setIsCopied] = useState(false);
 
   useEffect(() => {
-    const fetchPatients = async () => {
-      setIsLoadingPatients(true);
+    let active = true;
+    let fetching = false;
+    const fetchPatients = async (showLoading: boolean) => {
+      if (fetching) return;
+      fetching = true;
+      if (showLoading) {
+        setIsLoadingPatients(true);
+        setLoadError(null);
+      }
       try {
         const fetchedPatients = await getPatients();
-        setPatients(fetchedPatients);
-      } catch (err: any) {
-        console.error("Erro ao buscar pacientes:", err);
-        toast({
-          variant: 'destructive',
-          title: 'Erro ao carregar pacientes',
-          description: err.message || 'Não foi possível buscar os dados do servidor.',
-        });
+        if (active) {
+          setPatients(fetchedPatients);
+          setLoadError(null);
+        }
+      } catch {
+        if (active) {
+          setPatients([]);
+          setLoadError('Não foi possível carregar a fila completa. Tente novamente.');
+        }
       } finally {
-        setIsLoadingPatients(false);
+        fetching = false;
+        if (active) setIsLoadingPatients(false);
       }
     };
-
-    if (!authLoading && user) {
-      fetchPatients();
-    }
-  }, [user, authLoading, toast, triggerPatientsUpdate]);
+    if (authLoading || !user) return;
+    void fetchPatients(true);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void fetchPatients(false);
+    }, 30_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [user, authLoading, triggerPatientsUpdate, refreshSequence]);
 
   const filteredPatients = useMemo(() => {
     let sortedPatients = [...patients];
 
     if (activeTab === 'attention') {
-      // Sort by priority (desc) then by attention request time (asc)
-      sortedPatients.sort((a, b) => {
-        const priorityA = a.attentionRequest?.priority || a.subscription.priority || 1;
-        const priorityB = b.attentionRequest?.priority || b.subscription.priority || 1;
-        if (priorityB !== priorityA) return priorityB - priorityA;
-        const timeA = a.attentionRequest?.createdAt ? new Date(a.attentionRequest.createdAt as string).getTime() : 0;
-        const timeB = b.attentionRequest?.createdAt ? new Date(b.attentionRequest.createdAt as string).getTime() : 0;
-        return timeA - timeB;
-      });
+      sortedPatients.sort(compareAttentionPatients);
     }
 
     return sortedPatients
       .filter(patient => {
-        if (activeTab === 'attention') return patient.needsAttention && patient.status !== 'pending';
+        if (activeTab === 'attention') return isInAttentionQueue(patient);
         if (activeTab === 'pending') return patient.status === 'pending';
         if (activeTab === 'inactive') {
           if (patient.status === 'inactive_cancellation' || patient.status === 'inactive') return true;
@@ -292,7 +289,7 @@ export default function PatientsListPage() {
     setTimeout(() => setIsCopied(false), 2000);
   };
 
-  const attentionCount = useMemo(() => patients.filter(p => p.needsAttention && p.status !== 'pending').length, [patients]);
+  const attentionCount = useMemo(() => patients.filter(isInAttentionQueue).length, [patients]);
   const pendingCount = useMemo(() => patients.filter(p => p.status === 'pending').length, [patients]);
   const inactiveCount = useMemo(() => {
     const threeDaysAgo = subDays(new Date(), 3);
@@ -310,7 +307,7 @@ export default function PatientsListPage() {
   const PatientList = ({ list }: { list: Patient[] }) => {
     if (list.length === 0) {
       const messages = {
-        attention: 'Nenhum paciente precisando de atenção no momento.',
+        attention: 'Nenhuma solicitação de atenção encontrada nesta visualização.',
         pending: 'Nenhum paciente com cadastro pendente.',
         inactive: 'Nenhum paciente inativo. Ótimo engajamento! 🎉',
         all: 'Nenhum paciente encontrado.',
@@ -322,7 +319,7 @@ export default function PatientsListPage() {
           </div>
           <h3 className="text-xl font-semibold text-foreground">{messages[activeTab as keyof typeof messages]}</h3>
           <p className="text-muted-foreground mt-2 max-w-md mx-auto">
-            {activeTab === 'all' ? 'Tente popular o banco de dados ou verifique os outros filtros.' : 'Tudo em ordem por aqui! Aproveite para revisar outros pacientes.'}
+            {activeTab === 'all' ? 'Verifique os filtros aplicados.' : activeTab === 'attention' ? '' : 'Verifique as outras visualizações de pacientes.'}
           </p>
         </div>
       )
@@ -365,17 +362,30 @@ export default function PatientsListPage() {
 
               {patient.attentionRequest ? (
                 <div className="flex-grow mb-4 bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900/50 p-3 rounded-xl">
-                  <div className="flex items-center justify-between mb-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                     <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400">
                       <MessageCircleWarning className="h-4 w-4" />
                       <p className="text-xs font-bold uppercase tracking-wide">Atenção Necessária</p>
                     </div>
-                    <span className={cn('text-xs font-semibold px-2 py-0.5 rounded-full', urgencyConfig[classifyUrgency(patient.attentionRequest.reason)].className)}>
-                      {urgencyConfig[classifyUrgency(patient.attentionRequest.reason)].label}
+                    <span className={cn('max-w-full whitespace-normal text-xs font-semibold px-2 py-0.5 rounded-full', attentionPriorityConfig[patient.attentionRequest.priority].className)}>
+                      {attentionPriorityConfig[patient.attentionRequest.priority].label}
                     </span>
                   </div>
                   <p className="text-sm font-medium text-foreground mb-1">{patient.attentionRequest.reason}</p>
-                  <p className="text-xs text-muted-foreground italic line-clamp-2">"{patient.attentionRequest.triggerMessage}"</p>
+                  {patient.attentionRequest.conciergeDueAt ? (
+                    <p className="text-xs text-muted-foreground">
+                      Até {new Date(patient.attentionRequest.conciergeDueAt).toLocaleString('pt-BR', {
+                        timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short',
+                      })} · {patient.attentionRequest.conciergeAssignee || 'Equipe da clínica'}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground italic line-clamp-2">"{patient.attentionRequest.triggerMessage}"</p>
+                  )}
+                </div>
+              ) : isInAttentionQueue(patient) ? (
+                <div className="flex-grow mb-4 border border-yellow-300 bg-yellow-50 p-3 rounded-md">
+                  <p className="text-sm font-semibold text-yellow-900">Prioridade a revisar</p>
+                  <p className="text-xs text-yellow-900 mt-1">Paciente sinalizado sem detalhes de solicitação aberta.</p>
                 </div>
               ) : (
                 <div className="flex-grow mb-4">
@@ -534,6 +544,11 @@ export default function PatientsListPage() {
             <div className="text-center py-20">
               <Loader2 className="h-10 w-10 mx-auto animate-spin text-primary/50" />
               <p className="mt-4 text-muted-foreground animate-pulse">Sincronizando dados...</p>
+            </div>
+          ) : loadError ? (
+            <div role="alert" className="py-12 text-center space-y-3">
+              <p>{loadError}</p>
+              <Button variant="outline" onClick={() => setRefreshSequence(value => value + 1)}>Tentar novamente</Button>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">

@@ -1,4 +1,6 @@
 export type OnboardingStep = 'welcome' | 'complete';
+const PLAN_NAMES = { freemium: 'Semente', premium: 'Premium', vip: 'Concierge' };
+const CONFIRMATIONS = new Set(['sim', 'vamos', 'vamos la', 'ok', 'pode', 'bora', 'comecar']);
 export type OnboardingState = {
     patient_id: string;
     step: OnboardingStep;
@@ -23,7 +25,7 @@ export function getStepMessage(
     switch (step) {
         case 'welcome':
             const planEmoji = plan === 'premium' ? '💎' : plan === 'vip' ? '⭐' : '🌱';
-            const planName = plan.charAt(0).toUpperCase() + plan.slice(1);
+            const planName = PLAN_NAMES[plan];
             return `Olá, ${firstName}! 👋
 
 Bem-vindo ao Cuidar.me! Você está no plano ${planName} ${planEmoji}.
@@ -32,24 +34,11 @@ Vamos começar? Responda "Sim" para iniciar ou "Não" para cancelar seu cadastro
 
 
         case 'complete':
-            const timeText = 'pela manhã';
-
             if (plan === 'freemium') {
-                return `Pronto! 🌅 Seu cadastro está completo.
-
-Você receberá suas dicas ${timeText}. ☀️
-
-💎 _Dica: Faça um Upgrade para o Premium e tenha acesso total!_
-
-Bem-vindo ao Cuidar.me! 🚀`;
+                return 'Confirmação recebida! No portal, você pode ativar as dicas do Semente e receber até duas mensagens da campanha a cada 30 dias.';
             }
 
-            const planText = plan === 'vip' ? 'VIP' : 'Premium';
-            return `Perfeito! 🚀
-
-Seu acompanhamento ${planText} está ativo. Você receberá notificações diárias para te guiar na sua jornada.
-
-Vamos juntos! 💪`;
+            return `Confirmação recebida! Quando seu protocolo ${PLAN_NAMES[plan]} estiver ativo, você receberá os contatos de acompanhamento ao longo de cada semana.`;
 
         default:
             return 'Próximo passo...';
@@ -65,16 +54,15 @@ export function processStepResponse(
     currentData: OnboardingState['data']
 ): { data: OnboardingState['data']; error?: string } {
     const data = { ...currentData };
-    const normalizedResponse = response.trim().toLowerCase();
+    const normalizedResponse = response.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/[.!?]+$/u, '').trim();
 
     try {
         switch (step) {
             case 'welcome':
-                if (normalizedResponse.includes('não') || normalizedResponse === 'nao' || normalizedResponse === 'n') {
+                if (normalizedResponse === 'nao') {
                     return { data, error: 'CANCEL_ONBOARDING' };
                 }
-                const positiveWords = ['sim', 'vamos', 'ok', 'pode', 'bora', 'começar', 's'];
-                if (!positiveWords.some(word => normalizedResponse.includes(word))) {
+                if (!CONFIRMATIONS.has(normalizedResponse)) {
                     return { data, error: 'Por favor, responda "Sim" para começar ou "Não" para cancelar.' };
                 }
                 break;
@@ -85,6 +73,11 @@ export function processStepResponse(
     } catch (e) {
         return { data, error: 'Erro ao processar. Pode repetir?' };
     }
+}
+
+export function getWelcomeTemplateSid() {
+    const sid = process.env.TWILIO_WELCOME_TEMPLATE_SID?.trim();
+    return sid && /^HX[0-9a-f]{32}$/i.test(sid) ? sid : undefined;
 }
 
 /**

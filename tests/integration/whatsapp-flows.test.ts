@@ -187,6 +187,22 @@ describe('WhatsApp Integration Flows', () => {
         vi.clearAllMocks();
     });
 
+    it('handles opt-out without a clinical record instead of sending registration marketing', async () => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockResolvedValue(null);
+        expect((await handlePatientReply(mockPhone, 'SAIR', mockName)).success).toBe(true);
+        expect(mockHandleOptOut).toHaveBeenCalledWith(null, mockPhone, mockContainer.supabase);
+        expect(mockSendWhatsappMessage).not.toHaveBeenCalled();
+    });
+
+    it('responds to urgent text from an unknown number without pretending to notify a team', async () => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockResolvedValue(null);
+        expect((await handlePatientReply(mockPhone, 'dor no peito', mockName)).success).toBe(true);
+        expect(mockSendWhatsappMessage).toHaveBeenCalledWith(mockPhone, expect.stringContaining('Nao foi possivel vincular'), { purpose: 'safety' });
+        expect(mockClassifyMessageIntent).not.toHaveBeenCalled();
+    });
+
     // ===================================================================
     it('Scenario 1: New Patient (Unregistered) — sends registration link', async () => {
         mockContainer.supabase = createSupabaseMock();
@@ -210,6 +226,46 @@ describe('WhatsApp Integration Flows', () => {
 
         expect(result.success).toBe(true);
         expect(mockSendWelcomeMessage).toHaveBeenCalled();
+    });
+
+    it('propagates a welcome failure to the incoming worker', async () => {
+        mockContainer.supabase = createSupabaseMock({ systemMsgCount: 0 });
+        mockFindPatientByPhone.mockResolvedValue(activePatientRow);
+        mockSendWelcomeMessage.mockResolvedValueOnce({ success: false });
+        expect((await handlePatientReply(mockPhone, 'Hello', mockName)).success).toBe(false);
+    });
+
+    it('does not report registration delivery when the provider is unavailable', async () => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockResolvedValue(null);
+        mockSendWhatsappMessage.mockResolvedValueOnce(null);
+        expect((await handlePatientReply(mockPhone, 'Hello', mockName)).success).toBe(false);
+    });
+
+    it('does not report a quota reply as sent without provider acceptance', async () => {
+        mockContainer.supabase = createSupabaseMock({ rateLimitCount: 101 });
+        mockFindPatientByPhone.mockResolvedValue(activePatientRow);
+        mockSendWhatsappMessage.mockResolvedValueOnce(null);
+        expect((await handlePatientReply(mockPhone, 'Hello', mockName)).success).toBe(false);
+        expect(mockContainer.supabase.insert).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates quota history failure after a send without sending a second reply', async () => {
+        mockContainer.supabase = createSupabaseMock({ rateLimitCount: 101 });
+        mockFindPatientByPhone.mockResolvedValue(activePatientRow);
+        mockContainer.supabase.insert.mockResolvedValueOnce({ error: null })
+            .mockResolvedValueOnce({ error: { message: 'synthetic sensitive error' } });
+        expect((await handlePatientReply(mockPhone, 'Hello', mockName)).success).toBe(false);
+        expect(mockSendWhatsappMessage).toHaveBeenCalledOnce();
+        expect(mockContainer.supabase.insert).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not copy raw exceptions into clinical history or the worker result', async () => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockRejectedValueOnce(new Error('synthetic sensitive error'));
+        const result = await handlePatientReply(mockPhone, 'Hello', mockName);
+        expect(result).toEqual({ success: false, error: 'Patient message processing failed' });
+        expect(mockContainer.supabase.insert).not.toHaveBeenCalled();
     });
 
     // ===================================================================
@@ -274,6 +330,29 @@ describe('WhatsApp Integration Flows', () => {
         expect(mockProcessCheckinResponse).toHaveBeenCalled();
     });
 
+    it('propagates a check-in failure without falling back to AI or a second reply', async () => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockResolvedValue({ ...activePatientRow,
+            last_checkin_type: 'Pesagem Semanal - Fundamentos (Semana 1)',
+            last_checkin_at: new Date().toISOString() });
+        mockProcessCheckinResponse.mockRejectedValueOnce(new Error('synthetic partial write'));
+        expect((await handlePatientReply(mockPhone, '85', mockName)).success).toBe(false);
+        expect(mockProcessCheckinResponse).toHaveBeenCalledOnce();
+        expect(mockClassifyMessageIntent).not.toHaveBeenCalled();
+        expect(mockHandleAIConversation).not.toHaveBeenCalled();
+        expect(mockSendWhatsappMessage).not.toHaveBeenCalled();
+    });
+
+    it('propagates a failed AI conversation to the incoming worker', async () => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockResolvedValue(activePatientRow);
+        mockClassifyMessageIntent.mockResolvedValueOnce({ intent: 'question', confidence: 0.8, reason: 'Synthetic' });
+        mockHandleAIConversation.mockResolvedValueOnce({ success: false });
+        expect((await handlePatientReply(mockPhone, 'Como funciona?', mockName)).success).toBe(false);
+        expect(mockHandleAIConversation).toHaveBeenCalledOnce();
+        expect(mockSendWhatsappMessage).not.toHaveBeenCalled();
+    });
+
     // ===================================================================
     it('Scenario 7: SAIR — opt-out command', async () => {
         mockContainer.supabase = createSupabaseMock({ systemMsgCount: 5, rateLimitCount: 0 });
@@ -283,6 +362,26 @@ describe('WhatsApp Integration Flows', () => {
 
         expect(result.success).toBe(true);
         expect(mockHandleOptOut).toHaveBeenCalled();
+    });
+
+    it.each(['SAIR', 'Estou com dor no peito'])('routes safety message before quota and first contact: %s', async text => {
+        mockContainer.supabase = createSupabaseMock({ systemMsgCount: 0, rateLimitCount: 1000 });
+        mockFindPatientByPhone.mockResolvedValue({ ...activePatientRow, plan: 'freemium' });
+        expect((await handlePatientReply(mockPhone, text, mockName)).success).toBe(true);
+        expect(mockSendWelcomeMessage).not.toHaveBeenCalled();
+        expect(mockHandleAIConversation).not.toHaveBeenCalled();
+        expect(mockSendWhatsappMessage).not.toHaveBeenCalled();
+        expect(text === 'SAIR' ? mockHandleOptOut : mockHandleEmergency).toHaveBeenCalled();
+    });
+
+    it.each(['Adesão Semanal - Fundamentos (Semana 1)', 'Pesagem Semanal - Fundamentos (Semana 1)'])('accepts weekly replies after 24h: %s', async type => {
+        mockContainer.supabase = createSupabaseMock();
+        mockFindPatientByPhone.mockResolvedValue({ ...activePatientRow, last_checkin_type: type,
+            last_checkin_at: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() });
+        mockProcessCheckinResponse.mockResolvedValueOnce({ processed: true });
+        expect((await handlePatientReply(mockPhone, 'A', mockName)).success).toBe(true);
+        expect(mockProcessCheckinResponse).toHaveBeenCalled();
+        expect(mockClassifyMessageIntent).not.toHaveBeenCalled();
     });
 });
 

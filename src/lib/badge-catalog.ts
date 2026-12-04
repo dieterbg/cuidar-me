@@ -22,6 +22,14 @@ interface BadgeCriteria {
  * Catálogo completo de badges (20 badges)
  */
 export const BADGE_CATALOG: BadgeDefinition[] = [
+    {
+        id: 'badge_bronze',
+        name: 'Desbravador',
+        description: 'Conquista resgatada na loja de Health Coins.',
+        icon: '🥉',
+        rarity: 'comum',
+        criteria: { type: 'special', requirement: 'store_redemption' }
+    },
     // ===== CATEGORIA: STREAK (Sequências) =====
     {
         id: 'streak_7',

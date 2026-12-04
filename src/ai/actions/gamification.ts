@@ -41,6 +41,12 @@ export async function registerQuickAction(
         return { success: false, message: 'Ação inválida.', pointsEarned: 0 };
     }
 
+    // TypeScript types disappear at the HTTP boundary. Unknown keys would
+    // create fresh cooldown buckets and allow unlimited rewards.
+    if (perspectiveOverride !== undefined && !['alimentacao', 'movimento', 'hidratacao', 'disciplina', 'bemEstar'].includes(perspectiveOverride)) {
+        return { success: false, message: 'Perspectiva invalida.', pointsEarned: 0 };
+    }
+
     console.log(`[GAMIFICATION] registerQuickAction (Web UI) called for user ${session.userId} type ${type}`);
     return applyQuickAction(createServiceRoleClient(), session.userId, type, perspectiveOverride);
 }
@@ -75,15 +81,8 @@ export async function awardProfileCompletionPoints(): Promise<GamificationResult
         return { success: false, message: 'Pontos de perfil já concedidos.', pointsEarned: 0 };
     }
 
-    // Marca antes de pontuar para impedir concessão dupla em cliques repetidos.
-    const { error: markError } = await supabase
-        .from('patients')
-        .update({ gamification: { ...gamification, profileCompletionAwarded: true } })
-        .eq('user_id', session.userId);
-
-    if (markError) {
-        return { success: false, message: 'Erro ao salvar progresso.', pointsEarned: 0 };
-    }
-
-    return applyGamificationPoints(supabase, session.userId, 'disciplina', PROFILE_COMPLETION_POINTS);
+    return applyGamificationPoints(supabase, session.userId, 'disciplina', PROFILE_COMPLETION_POINTS, {
+        expected: patient.gamification,
+        updated: { ...gamification, profileCompletionAwarded: true },
+    });
 }

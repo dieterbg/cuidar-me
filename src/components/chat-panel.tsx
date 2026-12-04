@@ -4,13 +4,14 @@
 import { useState, useTransition, useEffect, useRef } from 'react';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { ArrowUp, Bot, Loader2, CheckCircle, MicOff, Sparkles, X } from 'lucide-react';
+import { ArrowUp, Bot, Loader2, CheckCircle, MicOff, Sparkles } from 'lucide-react';
 
-import { resolvePatientAttention, addMessageAndSendWhatsapp } from '@/ai/actions/messages';
+import { resolvePatientAttention, addMessageAndSendWhatsapp, getManualWhatsappState, cancelManualWhatsappAttempt } from '@/ai/actions/messages';
 import { suggestWhatsappReplies } from '@/ai/flows/suggest-whatsapp-replies';
 import { getPatientDetails } from '@/ai/actions/patients';
 import { getClinicalSummaryAction } from '@/ai/actions/clinical-summary';
 import type { Message, Patient } from '@/lib/types';
+import { MAX_MANUAL_WHATSAPP_CHARS } from '@/lib/manual-whatsapp';
 import { FileText } from 'lucide-react';
 import {
     Dialog,
@@ -30,33 +31,25 @@ import { cn } from '@/lib/utils';
 import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/hooks/use-auth';
 import { AlertTriangle } from 'lucide-react';
+import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription,
+    AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from '@/components/ui/alert-dialog';
 
 interface AttentionBoxProps {
     patient: Patient;
     onResolve: () => void;
     onUseReply: (reply: string) => void;
+    isResolving: boolean;
+    canResolve: boolean;
+    canUseReply: boolean;
 }
 
-function AttentionBox({ patient, onResolve, onUseReply }: AttentionBoxProps) {
-    const { toast } = useToast();
-    const [isResolving, startResolvingTransition] = useTransition();
-
+function AttentionBox({ patient, onResolve, onUseReply, isResolving, canResolve, canUseReply }: AttentionBoxProps) {
     if (!patient.attentionRequest) return null;
 
-    const { aiSummary, aiSuggestedReply, reason } = patient.attentionRequest;
-
-    const handleResolve = () => {
-        startResolvingTransition(async () => {
-            try {
-                await resolvePatientAttention(patient.id);
-                onResolve();
-                toast({ title: 'Alerta Resolvido', description: 'O paciente foi marcado como atendido.' });
-            } catch (error) {
-                console.error("Erro ao resolver alerta:", error);
-                toast({ variant: 'destructive', title: 'Erro ao resolver alerta.' });
-            }
-        });
-    };
+    const { aiSummary, aiSuggestedReply, reason, conciergeDueAt, conciergeAssignee } = patient.attentionRequest;
+    const conciergeDeadline = conciergeDueAt && new Date(conciergeDueAt).toLocaleString('pt-BR', {
+        timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short',
+    });
 
     return (
         <Card className="mb-4 border-amber-400 bg-amber-50 dark:bg-amber-900/20">
@@ -65,26 +58,27 @@ function AttentionBox({ patient, onResolve, onUseReply }: AttentionBoxProps) {
                     <AlertTriangle /> Ação Necessária: {reason}
                 </CardTitle>
                 <CardDescription className="text-amber-700 dark:text-amber-400">
-                    A IA detectou uma situação que requer sua atenção.
+                    {conciergeDeadline ? `Contato até ${conciergeDeadline} · ${conciergeAssignee || 'Equipe da clínica'}`
+                        : 'Solicitação registrada para revisão da equipe.'}
                 </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
                 <div>
-                    <h4 className="font-semibold text-sm">Resumo da IA</h4>
+                    <h4 className="font-semibold text-sm">{conciergeDeadline ? 'O que fazer' : 'Resumo da IA'}</h4>
                     <p className="text-sm text-muted-foreground">{aiSummary}</p>
                 </div>
-                <div>
+                {!conciergeDeadline && <div>
                     <h4 className="font-semibold text-sm">Sugestão de Resposta</h4>
                     <p className="text-sm text-muted-foreground italic p-2 border-l-2 border-muted-foreground/50">"{aiSuggestedReply}"</p>
-                </div>
+                </div>}
             </CardContent>
-            <CardFooter className="flex gap-2">
-                <Button size="sm" onClick={() => onUseReply(aiSuggestedReply)}>
-                    Usar e Enviar
-                </Button>
-                <Button size="sm" variant="ghost" onClick={handleResolve} disabled={isResolving}>
-                    {isResolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <X className="h-4 w-4" />}
-                    Dispensar
+            <CardFooter className="flex flex-wrap gap-2">
+                {!conciergeDeadline && <Button size="sm" onClick={() => onUseReply(aiSuggestedReply)} disabled={!canUseReply}>
+                    Usar como rascunho
+                </Button>}
+                <Button size="sm" variant="ghost" onClick={onResolve} disabled={isResolving || !canResolve || !patient.attentionRequest.id}>
+                    {isResolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle className="h-4 w-4" />}
+                    {conciergeDeadline ? 'Registrar check-in realizado' : 'Resolver este alerta'}
                 </Button>
             </CardFooter>
         </Card>
@@ -104,10 +98,36 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
     const { toast } = useToast();
     const { profile } = useAuth();
     const [isReplyPending, startReplyTransition] = useTransition();
-    const [isResolving, startResolvingTransition] = useTransition();
+    const [isResolving, setIsResolving] = useState(false);
+    const resolutionInFlight = useRef(false);
+    const activePatientId = useRef(patient?.id);
+    activePatientId.current = patient?.id;
+    const mounted = useRef(true);
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
 
-    const [message, setMessage] = useState('');
+    const [drafts, setDrafts] = useState<Record<string, string>>({});
+    const message = patient ? drafts[patient.id] || '' : '';
+    const setMessage = (text: string) => {
+        if (patient && mounted.current && activePatientId.current === patient.id) {
+            setDrafts(previous => ({ ...previous, [patient.id]: text }));
+        }
+    };
     const [isSending, setIsSending] = useState(false);
+    const sendInFlight = useRef(false);
+    const [sendNotices, setSendNotices] = useState<Record<string, {
+        title: string; description: string; warning: boolean; blocked: boolean; cancellableId?: string;
+    }>>({});
+    const sendNotice = patient ? sendNotices[patient.id] : undefined;
+    const [manualStateReady, setManualStateReady] = useState<string | null>(null);
+    const [manualRefresh, setManualRefresh] = useState(0);
+    const [isCheckingSend, setIsCheckingSend] = useState(false);
+    const [cancelTarget, setCancelTarget] = useState<{ patientId: string; attemptId: string } | null>(null);
+    const [isCancelling, setIsCancelling] = useState(false);
+    const cancellationInFlight = useRef(false);
+    const confirmedCancellations = useRef(new Set<string>());
 
     const [clinicalSummary, setClinicalSummary] = useState<string | null>(null);
     const [isSummaryLoading, setIsSummaryLoading] = useState(false);
@@ -177,6 +197,92 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
 
     const patientId = patient?.id;
 
+    useEffect(() => {
+        let active = true;
+        setManualStateReady(null);
+        setCancelTarget(null);
+        if (!patientId) return;
+        setIsCheckingSend(true);
+        void (async () => {
+            try {
+                const lookup = await getManualWhatsappState(patientId);
+                if (!active) return;
+                if (!lookup.success) throw new Error('Lookup unavailable');
+                const result = lookup.result;
+                confirmedCancellations.current.delete(patientId);
+                setSendNotices(previous => {
+                    const next = { ...previous };
+                    if (!result) delete next[patientId];
+                    else next[patientId] = {
+                        title: result.requiresReconciliation ? 'Tentativa pendente de conciliação'
+                            : result.dispatchStatus === 'cancelled' ? 'Tentativa cancelada antes do envio'
+                            : result.dispatchStatus === 'accepted' ? 'Registros do último envio confirmados' : 'Última tentativa não enviada',
+                        description: result.requiresReconciliation ? 'Consulte novamente para verificar e reparar os registros. Esta consulta não reenvia mensagens.'
+                            : result.dispatchStatus === 'cancelled' ? 'A tentativa foi encerrada sem reserva de envio. Nenhuma mensagem foi reenviada.'
+                            : result.deliveryStatus === 'delivered' ? 'Entrega confirmada pelo provedor.'
+                            : result.deliveryStatus === 'failed' ? 'O provedor informou falha na entrega. Não houve reenvio.'
+                            : result.dispatchStatus === 'accepted' ? 'Aceitação registrada; entrega e leitura não confirmadas.' : 'Revise a situação antes de iniciar uma nova tentativa.',
+                        warning: result.requiresReconciliation || result.dispatchStatus !== 'accepted' || result.deliveryStatus === 'failed',
+                        blocked: result.requiresReconciliation,
+                        cancellableId: result.canCancel && result.requiresReconciliation ? result.attemptId : undefined,
+                    };
+                    return next;
+                });
+                setManualStateReady(patientId);
+                if (result?.historyStatus === 'saved') {
+                    try {
+                        const details = await getPatientDetails(patientId);
+                        if (active && details.patient?.id === patientId) onPatientUpdate(details.patient);
+                    } catch {
+                        if (active) setSendNotices(previous => ({ ...previous, [patientId]: {
+                            ...previous[patientId], warning: true,
+                            description: 'Registros confirmados, mas a conversa não foi atualizada. Consulte novamente sem reenviar.',
+                        } }));
+                    }
+                }
+            } catch {
+                if (active) setSendNotices(previous => ({ ...previous, [patientId]: {
+                    title: confirmedCancellations.current.has(patientId) ? 'Tentativa cancelada; atualização pendente' : 'Consulta de envios indisponível',
+                    description: 'Consulte novamente antes de enviar. Nenhuma mensagem foi disparada por esta consulta.', warning: true, blocked: true } }));
+            } finally { if (active) setIsCheckingSend(false); }
+        })();
+        return () => { active = false; };
+        // Refresh intentionally follows the patient ID, not parent callbacks/objects.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [patientId, manualRefresh]);
+
+    const handleCancelAttempt = async () => {
+        const target = cancelTarget;
+        if (!target || target.patientId !== patientId || target.attemptId !== sendNotice?.cancellableId
+            || cancellationInFlight.current || sendInFlight.current || isCheckingSend || manualStateReady !== patientId) return;
+        cancellationInFlight.current = true;
+        setIsCancelling(true);
+        setManualStateReady(null);
+        const isCurrent = () => mounted.current && activePatientId.current === target.patientId;
+        let confirmed = false;
+        try {
+            const result = await cancelManualWhatsappAttempt(target.patientId, target.attemptId);
+            confirmed = result.success && result.attemptId === target.attemptId;
+        } catch { /* Keep the composer blocked until a fresh persisted-state lookup succeeds. */ }
+        if (mounted.current) {
+            if (confirmed) confirmedCancellations.current.add(target.patientId);
+            const notice = { title: confirmed ? 'Tentativa cancelada; atualização pendente' : 'Cancelamento não confirmado',
+                description: confirmed ? 'O rascunho foi preservado. Consultando os registros antes de liberar novos envios.'
+                    : 'Consulte os registros antes de enviar. Uma tentativa com reserva de envio não pode ser cancelada aqui.',
+                warning: true, blocked: true };
+            setSendNotices(previous => ({ ...previous, [target.patientId]: notice }));
+            setCancelTarget(previous => previous === target ? null : previous);
+            if (isCurrent()) {
+                toast({ title: notice.title, description: notice.description });
+                // Refresh can discover a newer pending attempt from another tab.
+                // A successful cancellation alone never releases the composer.
+                if (confirmed) setManualRefresh(value => value + 1);
+            }
+            setIsCancelling(false);
+        }
+        cancellationInFlight.current = false;
+    };
+
     const scrollToBottom = () => {
         setTimeout(() => {
             const viewport = scrollAreaRef.current?.querySelector('div');
@@ -214,72 +320,93 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
     };
 
     const handleSendMessage = async () => {
-        if (!message.trim() || isSending || !patientId || !patient?.whatsappNumber) return;
-
+        if (!message.trim() || message.length > MAX_MANUAL_WHATSAPP_CHARS
+            || sendInFlight.current || cancellationInFlight.current || sendNotice?.blocked || !patientId || manualStateReady !== patientId || isCheckingSend) return;
+        confirmedCancellations.current.delete(patientId);
+        sendInFlight.current = true;
         setIsSending(true);
-        console.log("[ChatPanel] Iniciando envio de mensagem...");
-
+        const outgoingText = message;
+        const isCurrentPatient = () => mounted.current && activePatientId.current === patientId;
+        const showNotice = (notice: NonNullable<typeof sendNotice>) => {
+            if (mounted.current) setSendNotices(previous => ({ ...previous, [patientId]: notice }));
+            if (isCurrentPatient()) toast({ title: notice.title, description: notice.description,
+                ...(notice.warning ? { variant: 'destructive' as const } : {}) });
+        };
         try {
-            // Use the new server action
-            const result = await addMessageAndSendWhatsapp(patientId, patient.whatsappNumber, message);
-
-            if (!result.success) {
-                throw new Error(result.error);
+            // The destination is resolved on the server; sending never resolves alerts.
+            const result = await addMessageAndSendWhatsapp(patientId, '', outgoingText, crypto.randomUUID());
+            if (result?.dispatchStatus === 'accepted') {
+                if (mounted.current) setDrafts(previous => previous[patientId] === outgoingText
+                    ? { ...previous, [patientId]: '' } : previous);
+                let refreshFailed = false;
+                if (result.historyStatus === 'saved' && isCurrentPatient()) {
+                    try {
+                        const details = await getPatientDetails(patientId);
+                        if (!details.patient || details.patient.id !== patientId) throw new Error('Invalid refresh');
+                        if (isCurrentPatient()) onPatientUpdate(details.patient);
+                    } catch { refreshFailed = true; }
+                }
+                showNotice({
+                    title: result.success ? (refreshFailed ? 'Envio aceito; atualização pendente' : result.reused ? 'Envio já registrado' : 'Mensagem aceita pelo provedor')
+                        : 'Envio aceito; registro incompleto',
+                    description: result.success
+                        ? (refreshFailed ? 'A tela não pôde ser atualizada. Recarregue sem reenviar a mensagem.'
+                            : result.deliveryStatus === 'delivered' ? 'Entrega confirmada pelo provedor.'
+                            : result.deliveryStatus === 'failed' ? 'O provedor informou falha na entrega. Não houve reenvio.' : 'Entrega e leitura ainda não confirmadas.')
+                        : `Histórico ${result.historyStatus === 'saved' ? 'confirmado' : 'não confirmado'}; resumo do paciente ${['saved', 'newer_preserved'].includes(result.patientSummaryStatus) ? 'confirmado' : 'não confirmado'}; auditoria ${result.auditStatus === 'saved' ? 'confirmada' : 'não confirmada'}. Confira os registros sem reenviar.`,
+                    warning: !result.success || refreshFailed || result.deliveryStatus === 'failed', blocked: result.requiresReconciliation,
+                });
+            } else if (result && ['not_attempted', 'blocked', 'rejected', 'cancelled'].includes(result.dispatchStatus)) {
+                showNotice({ title: 'Envio não realizado', description: result.error || 'Confira o cadastro e a disponibilidade do canal.', warning: true, blocked: result.requiresReconciliation });
+            } else {
+                showNotice({ title: 'Envio sem confirmação', warning: true, blocked: true,
+                    description: 'Confira o provedor e o histórico antes de iniciar outro envio. O rascunho foi preservado; não reenvie automaticamente.' });
             }
-
-            console.log("[ChatPanel] Mensagem enviada com sucesso pela Server Action.");
-
-            // Clear the input
-            setMessage('');
-
-            // If patient needed attention, resolve it
-            if (patient?.needsAttention) {
-                await handleResolveAttention(false); // Resolve silently
-            }
-
-            // The real-time listener will update the conversation, 
-            // but we can manually trigger a patient data refresh.
-            const details = await getPatientDetails(patientId);
-            if (details.patient) onPatientUpdate(details.patient);
-
-
-        } catch (error) {
-            console.error("[ChatPanel] Erro ao enviar mensagem:", error);
-            toast({ variant: 'destructive', title: 'Erro ao Enviar Mensagem', description: error instanceof Error ? error.message : 'Falha na comunicação com o servidor.' });
+        } catch {
+            // A lost action response can conceal provider acceptance. Never invite a blind retry.
+            showNotice({ title: 'Envio sem confirmação', warning: true, blocked: true,
+                description: 'Confira o provedor e o histórico antes de iniciar outro envio. O rascunho foi preservado; não reenvie automaticamente.' });
         } finally {
-            setIsSending(false);
+            sendInFlight.current = false;
+            if (mounted.current) setIsSending(false);
         }
     }
 
-    const handleResolveAttention = async (showToast = true) => {
-        if (!patientId) return;
-        startResolvingTransition(async () => {
-            try {
-                await resolvePatientAttention(patientId);
-                // Fetch updated patient data and pass it up
-                const details = await getPatientDetails(patientId);
-                if (details.patient) {
-                    onPatientUpdate(details.patient);
-                }
-                if (showToast) {
-                    toast({ title: 'Alerta Resolvido', description: 'O paciente foi marcado como atendido.' });
-                }
-            } catch (error) {
-                console.error("Erro ao resolver alerta:", error);
-                if (showToast) {
-                    toast({ variant: 'destructive', title: 'Erro ao resolver alerta.' });
-                }
+    const handleResolveAttention = async () => {
+        const requestId = patient?.attentionRequest?.id;
+        if (!patientId || !requestId || resolutionInFlight.current) return;
+        resolutionInFlight.current = true;
+        setIsResolving(true);
+        const isCurrentPatient = () => mounted.current && activePatientId.current === patientId;
+        try {
+            const result = await resolvePatientAttention(patientId, requestId);
+            if (!isCurrentPatient()) return;
+            if (!result.success) {
+                toast({ variant: 'destructive', title: 'Resolução não confirmada', description: result.error });
+                return;
             }
-        });
-    }
-
-    const handleAttentionBoxResolve = () => {
-        // Just visually update the parent component
-        const details = getPatientDetails(patient!.id);
-        details.then(d => {
-            if (d.patient) onPatientUpdate(d.patient)
-        })
-    }
+            // Keep the current alert visible until a fresh read succeeds. A failed
+            // refresh must not be reported as a failed write or as an empty queue.
+            try {
+                const details = await getPatientDetails(patientId);
+                if (!details.patient || details.patient.id !== patientId) throw new Error('Invalid refresh');
+                if (!isCurrentPatient()) return;
+                onPatientUpdate(details.patient);
+            } catch {
+                if (isCurrentPatient()) toast({ variant: 'destructive', title: 'Alerta resolvido; atualização pendente',
+                    description: 'A gravação foi confirmada, mas a tela não foi atualizada. Recarregue a fila.' });
+                return;
+            }
+            toast({ title: result.status === 'already_resolved' ? 'Alerta já estava resolvido' : 'Alerta resolvido',
+                description: 'A resolução se refere somente ao alerta selecionado.' });
+        } catch {
+            if (isCurrentPatient()) toast({ variant: 'destructive', title: 'Resolução não confirmada',
+                description: 'Atualize a fila antes de tentar novamente.' });
+        } finally {
+            resolutionInFlight.current = false;
+            if (mounted.current) setIsResolving(false);
+        }
+    };
 
     const handleUseReply = async (reply: string) => {
         setMessage(reply);
@@ -287,7 +414,8 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
 
 
     const canSendMessage = (patient?.subscription.plan === 'premium' || patient?.subscription.plan === 'vip') && patient?.status === 'active';
-    const canSuggestReply = (profile?.role === 'admin' || profile?.role === 'equipe_saude' || profile?.role === 'assistente') && canSendMessage;
+    const isStaff = profile?.role === 'admin' || profile?.role === 'equipe_saude' || profile?.role === 'assistente';
+    const canSuggestReply = isStaff && canSendMessage;
 
     if (!patient) {
         return (
@@ -306,11 +434,12 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
 
     return (
         <div className="flex flex-col">
-            {patient?.attentionRequest && patient.needsAttention && (
-                <AttentionBox patient={patient} onResolve={handleAttentionBoxResolve} onUseReply={handleUseReply} />
+            {patient.attentionRequest && (
+                <AttentionBox patient={patient} onResolve={handleResolveAttention} onUseReply={handleUseReply}
+                    isResolving={isResolving} canResolve={isStaff} canUseReply={canSuggestReply && !isSending && !sendNotice?.blocked} />
             )}
             <Card>
-                <CardHeader className="flex flex-row items-center justify-between gap-4">
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-4">
                     <div className="flex items-center gap-4">
                         <Avatar className="h-10 w-10 border">
                             <AvatarImage src={patient?.avatar} alt={patient?.name} data-ai-hint="person portrait" />
@@ -322,10 +451,7 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
                         </div>
                     </div>
                     {patient?.needsAttention && !patient.attentionRequest && (
-                        <Button variant="outline" size="sm" onClick={() => handleResolveAttention()} disabled={isResolving}>
-                            {isResolving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-2 h-4 w-4 text-green-500" />}
-                            {isResolving ? 'Resolvendo...' : 'Marcar como Resolvido'}
-                        </Button>
+                        <Badge variant="outline" className="max-w-full whitespace-normal">Sinalização sem alerta identificado: revisão necessária</Badge>
                     )}
                 </CardHeader>
                 <ScrollArea className="h-[50vh] p-4 border-y" ref={scrollAreaRef}>
@@ -366,6 +492,21 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
                     </div>
                 </ScrollArea>
                 <div className="p-4 space-y-2 border-t bg-background">
+                    <Button size="sm" variant="outline" onClick={() => setManualRefresh(value => value + 1)} disabled={isCheckingSend || isSending || isCancelling}>
+                        {isCheckingSend ? 'Consultando envios...' : 'Consultar registros de envio'}
+                    </Button>
+                    {isStaff && sendNotice?.cancellableId && (
+                        <Button size="sm" variant="outline" disabled={isCheckingSend || isSending || isCancelling || manualStateReady !== patientId}
+                            onClick={() => setCancelTarget({ patientId: patient.id, attemptId: sendNotice.cancellableId! })}>
+                            Cancelar tentativa não iniciada
+                        </Button>
+                    )}
+                    {sendNotice && (
+                        <div role={sendNotice.warning ? 'alert' : 'status'} className="text-sm break-words">
+                            <p className="font-semibold">{sendNotice.title}</p>
+                            <p className="text-muted-foreground">{sendNotice.description}</p>
+                        </div>
+                    )}
                     {canSendMessage ? (
                         <div className="relative">
                             <Textarea
@@ -374,8 +515,9 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
                                 onChange={(e) => setMessage(e.target.value)}
                                 className="pr-24"
                                 rows={2}
+                                maxLength={MAX_MANUAL_WHATSAPP_CHARS}
                                 onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSendMessage(); } }}
-                                disabled={isSending}
+                                disabled={isSending || isCancelling || sendNotice?.blocked || manualStateReady !== patientId || isCheckingSend}
                             />
                             <div className="absolute right-2 top-1/2 -translate-y-1/2 flex gap-1">
                                 {canSuggestReply && (
@@ -384,13 +526,13 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
                                             <FileText className="mr-2 h-4 w-4" />
                                             {isSummaryLoading ? '...' : 'Resumo'}
                                         </Button>
-                                        <Button onClick={handleSuggestReply} disabled={isReplyPending || isSending} variant="outline" size="sm">
+                                        <Button onClick={handleSuggestReply} disabled={isReplyPending || isSending || sendNotice?.blocked} variant="outline" size="sm">
                                             <Sparkles className="mr-2 h-4 w-4" />
                                             {isReplyPending ? '...' : 'Sugerir'}
                                         </Button>
                                     </>
                                 )}
-                                <Button size="icon" className="h-9 w-9" onClick={handleSendMessage} disabled={isSending || !message.trim()}>
+                                <Button size="icon" aria-label="Enviar mensagem" title="Enviar mensagem" className="h-9 w-9" onClick={handleSendMessage} disabled={isSending || isCancelling || sendNotice?.blocked || !message.trim() || message.length > MAX_MANUAL_WHATSAPP_CHARS || manualStateReady !== patientId || isCheckingSend}>
                                     {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-4 w-4" />}
                                 </Button>
                             </div>
@@ -403,6 +545,25 @@ export function ChatPanel({ patient, conversation, onNewMessage, onPatientUpdate
                     )}
                 </div>
             </Card>
+
+            <AlertDialog open={!!cancelTarget && cancelTarget.patientId === patientId}
+                onOpenChange={open => { if (!open && !cancellationInFlight.current) setCancelTarget(null); }}>
+                <AlertDialogContent>
+                    <AlertDialogHeader>
+                        <AlertDialogTitle>Cancelar esta tentativa?</AlertDialogTitle>
+                        <AlertDialogDescription>
+                            O cancelamento só será permitido se ainda não existir reserva de envio.
+                            O rascunho será preservado e nenhuma nova mensagem será enviada automaticamente.
+                        </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                        <AlertDialogCancel disabled={isCancelling}>Voltar</AlertDialogCancel>
+                        <AlertDialogAction disabled={isCancelling} onClick={event => { event.preventDefault(); void handleCancelAttempt(); }}>
+                            {isCancelling ? 'Cancelando...' : 'Confirmar cancelamento'}
+                        </AlertDialogAction>
+                    </AlertDialogFooter>
+                </AlertDialogContent>
+            </AlertDialog>
 
             <Dialog open={isSummaryOpen} onOpenChange={setIsSummaryOpen}>
                 <DialogContent className="max-w-2xl max-h-[80vh] overflow-y-auto">

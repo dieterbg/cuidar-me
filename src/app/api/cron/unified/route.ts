@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { processMessageQueue } from '@/ai/handle-patient-reply';
 import { scheduleProtocolMessages } from '@/cron/send-protocol-messages';
-import { sendDailyCheckins } from '@/cron/send-daily-checkins';
 import { sendFreemiumTips } from '@/cron/send-freemium-tips';
 import { createServiceRoleClient } from '@/lib/supabase-server-utils';
 import { getHours } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone, toZonedTime } from 'date-fns-tz';
 
 // Prevent Next.js from caching Supabase query results in the Data Cache
 export const dynamic = 'force-dynamic';
@@ -30,7 +29,8 @@ async function handleCronRequest(request: NextRequest) {
         messageQueue: null,
         protocolScheduling: null,
         dailyCheckins: null,
-        freemiumTips: null
+        freemiumTips: null,
+        conciergeCheckins: { scheduled: 0 },
     };
 
     try {
@@ -72,6 +72,28 @@ async function handleCronRequest(request: NextRequest) {
             results.protocolScheduling = { success: false, error: e.message };
         }
 
+        // Enqueue before draining, so eligible Semente messages can leave in the
+        // same run while still using the central claim and weekly budget.
+        try {
+            results.freemiumTips = await sendFreemiumTips();
+        } catch (e: any) {
+            results.freemiumTips = { success: false, error: e.message };
+        }
+
+        const conciergeAssignee = process.env.CONCIERGE_STAFF_USER_ID?.trim();
+        if (currentHour === 8 && conciergeAssignee) {
+            try {
+                const { data, error } = await createServiceRoleClient().rpc('schedule_concierge_checkins', {
+                    p_assignee: conciergeAssignee,
+                    p_day: formatInTimeZone(new Date(), 'America/Sao_Paulo', 'yyyy-MM-dd'),
+                });
+                if (error || typeof data !== 'number') throw new Error('Unable to schedule Concierge check-ins');
+                results.conciergeCheckins = { scheduled: data };
+            } catch {
+                results.conciergeCheckins = { success: false, error: 'Não foi possível agendar os check-ins do Concierge.' };
+            }
+        }
+
         // TASK 2: Process Message Queue — envia mensagens pendentes com send_at no passado
         try {
             const queueSupabase = createServiceRoleClient();
@@ -87,22 +109,14 @@ async function handleCronRequest(request: NextRequest) {
         // Check-ins só existem via gamificação (dentro de protocolos).
         results.dailyCheckins = { processed: 0, skipped: 0, error: null };
 
-        // TASK 4: Freemium Tips (Logic inside sendFreemiumTips checks for 8 AM)
-        try {
-            results.freemiumTips = await sendFreemiumTips();
-            console.log(`[UNIFIED CRON] Freemium tips results:`, results.freemiumTips);
-        } catch (e: any) {
-            console.error('[UNIFIED CRON] Freemium tips error:', e);
-            results.freemiumTips = { success: false, error: e.message };
-        }
-
         const duration = Date.now() - startTime;
+        const success = Object.values(results).every((result: any) => result && result.success !== false && !result.error);
         return NextResponse.json({
-            success: true,
+            success,
             durationMs: duration,
             results,
             timestamp: brazilTime.toISOString()
-        });
+        }, { status: success ? 200 : 503 });
 
     } catch (error: any) {
         console.error('[UNIFIED CRON] Fatal error:', error);

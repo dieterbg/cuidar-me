@@ -1,6 +1,4 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { transformPatientFromSupabase } from '@/lib/supabase-transforms';
-import { generateChatbotReply } from '@/ai/flows/generate-chatbot-reply';
 import { sendWhatsappMessage } from '@/lib/twilio';
 
 /**
@@ -10,37 +8,31 @@ export async function handleEmergency(
     patient: any,
     messageText: string,
     whatsappNumber: string,
-    supabase: SupabaseClient
+    supabase: SupabaseClient,
+    messageSid?: string,
 ): Promise<{ success: boolean }> {
     console.log('[EMERGENCY] Escalating immediately');
 
-    const transformedPatient = transformPatientFromSupabase(patient);
-    const aiResponse = await generateChatbotReply({
-        patient: transformedPatient,
-        patientMessage: `[EMERGÊNCIA] ${messageText}`,
-        protocolContext: '',
+    // Do not wait for an LLM to create a safety-critical task.
+    const { data: requestId, error: alertError } = await supabase.rpc('register_whatsapp_emergency', {
+        p_patient_id: patient.id,
+        p_message_sid: messageSid ?? null,
+        p_text: messageText,
     });
-
-    // Forçar escalonamento
-    await supabase.from('attention_requests').insert({
-        patient_id: patient.id,
-        reason: 'Emergência Detectada',
-        trigger_message: messageText,
-        ai_summary: `Sistema detectou emergência: ${messageText}`,
-        ai_suggested_reply: 'Entre em contato URGENTEMENTE.',
-        priority: 1,
-    });
-
-    await supabase.from('patients').update({ needs_attention: true }).eq('id', patient.id);
-
-    if (aiResponse.chatbotReply) {
-        await sendWhatsappMessage(whatsappNumber, aiResponse.chatbotReply);
-        await supabase.from('messages').insert({
+    const registered = !alertError && typeof requestId === 'string' && !!requestId;
+    const reply = 'Esta conversa nao e um servico de emergencia. Se houver risco imediato, procure atendimento de urgencia agora. ' +
+        (registered
+            ? 'Seu relato foi registrado como prioritario para revisao da equipe, sem garantia de resposta imediata.'
+            : 'Nao consegui confirmar o registro para a equipe. Entre em contato diretamente com a clinica.');
+    const sent = await sendWhatsappMessage(whatsappNumber, reply, { purpose: 'safety' });
+    if (sent) {
+        const { error: messageError } = await supabase.from('messages').insert({
             patient_id: patient.id,
             sender: 'me',
-            text: aiResponse.chatbotReply,
+            text: reply,
         });
+        if (messageError) return { success: false };
     }
 
-    return { success: true };
+    return { success: registered && !!sent };
 }

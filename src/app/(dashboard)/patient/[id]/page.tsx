@@ -1,4 +1,5 @@
 "use client";
+import { requestWhatsAppWelcome } from '@/lib/onboarding-status';
 
 import { notFound, useRouter, useParams } from 'next/navigation';
 import { useMemo, useState, useEffect, useCallback, useTransition } from 'react';
@@ -410,26 +411,16 @@ export default function PatientProfilePage() {
                                 size="sm"
                                 className="border-green-200 hover:bg-green-50 text-green-700 h-9"
                                 onClick={async () => {
-                                    toast({ title: "📱 Iniciando Onboarding...", description: "Manual re-trigger." });
                                     try {
-                                        const res = await fetch('/api/onboarding/initiate', {
-                                            method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ patientId: patient.id }),
-                                        });
-                                        if (res.ok) {
-                                            toast({ title: "✅ Onboarding Enviado!", description: "Mensagem reenviada.", className: "bg-green-50" });
-                                        } else {
-                                            const data = await res.json();
-                                            throw new Error(data.error);
-                                        }
+                                        const description = await requestWhatsAppWelcome(patient.id);
+                                        toast({ title: 'Boas-vindas no WhatsApp', description });
                                     } catch (err: any) {
                                         toast({ variant: "destructive", title: "❌ Erro", description: err.message });
                                     }
                                 }}
                             >
                                 <MessageSquare className="mr-2 h-4 w-4" />
-                                Onboarding
+                                Boas-vindas
                             </Button>
                             <Dialog open={isEditModalOpen} onOpenChange={setIsEditModalOpen}>
                                 <DialogTrigger asChild>

@@ -7,39 +7,20 @@ import { transformPatientFromSupabase } from '@/lib/supabase-transforms';
 import { normalizeBrazilianNumber } from '@/lib/utils';
 import type { Patient, HealthMetric, SentVideo, Message } from '@/lib/types';
 import { addHealthMetricRecord } from '@/lib/health-metrics-store';
+import { attachOpenAttentionRequests, loadPatientListRows } from '@/lib/attention-queue-store';
 import { authErrorMessage, getAuthenticatedUserAndRole, requireAdmin, requirePatientOwnerOrStaff, STAFF_ROLES } from '@/lib/authz';
 
 // Force recompile: 2025-11-25T00:45:00
 // ... (código anterior)
 
 export async function getPatients(): Promise<Patient[]> {
-    const supabase = createClient();
-
-    // Check if user is admin/staff to use admin client
-    const { data: { user } } = await supabase.auth.getUser();
-
-    let queryBuilder;
-
-    if (user) {
-        const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single();
-        if (profile?.role === 'admin' || profile?.role === 'equipe_saude' || profile?.role === 'assistente') {
-            const adminSupabase = createAdminClient();
-            queryBuilder = adminSupabase.from('patients').select('*');
-        } else {
-            queryBuilder = supabase.from('patients').select('*');
-        }
-    } else {
-        queryBuilder = supabase.from('patients').select('*');
-    }
-
-    const { data, error } = await queryBuilder.order('created_at', { ascending: false });
-
-    if (error) {
-        console.error('Error fetching patients:', error);
-        return [];
-    }
-
-    return (data || []).map(transformPatientFromSupabase);
+    const auth = await getAuthenticatedUserAndRole();
+    const isStaff = !!auth.role && STAFF_ROLES.includes(auth.role as any);
+    const supabase = isStaff ? createAdminClient() : createClient();
+    const rows = await loadPatientListRows(supabase, isStaff ? undefined : auth.userId);
+    const patients = rows.map(transformPatientFromSupabase);
+    // Internal clinical summaries are for staff, not an extra patient-facing data surface.
+    return isStaff ? attachOpenAttentionRequests(supabase, patients) : patients;
 }
 
 export async function getPatientProfileByUserId(userId: string): Promise<Patient | null> {
@@ -73,7 +54,7 @@ export async function getPatientDetails(patientId: string): Promise<{
     sentVideos: SentVideo[];
     messages: Message[];
 }> {
-    await requirePatientOwnerOrStaff(patientId);
+    const access = await requirePatientOwnerOrStaff(patientId);
     const supabase = createAdminClient();
 
     // Fetch patient
@@ -114,7 +95,8 @@ export async function getPatientDetails(patientId: string): Promise<{
         .order('created_at', { ascending: false })
         .limit(50); // Limit to last 50 messages for performance
 
-    const patient = transformPatientFromSupabase(patientData);
+    const transformed = transformPatientFromSupabase(patientData);
+    const patient = access.isStaff ? (await attachOpenAttentionRequests(supabase, [transformed]))[0] : transformed;
 
     // Map protocol from join if exists
     if (patientData.patient_protocols && patientData.patient_protocols.length > 0) {
@@ -320,8 +302,10 @@ export async function createPatientRecord(patientData: Partial<Patient>): Promis
         const { data: existingPatient, error: searchError } = await adminSupabase
             .from('patients')
             .select('*')
-            .eq('whatsapp_number', patientData.whatsappNumber)
-            .single();
+            .eq('whatsapp_number', normalizeBrazilianNumber(patientData.whatsappNumber))
+            .maybeSingle();
+
+        if (searchError) return { success: false, error: 'Nao foi possivel verificar o cadastro existente.' };
 
         if (existingPatient) {
             console.log('Found existing patient with this WhatsApp');
@@ -338,8 +322,12 @@ export async function createPatientRecord(patientData: Partial<Patient>): Promis
                 return { success: false, error: 'Este número de WhatsApp já está associado a outra conta.' };
             }
 
-            // Case C: Unlinked (Ghost Patient) -> Claim it!
+            // Account authentication does not prove ownership of this phone.
+            // Legacy records require an authorized staff reconciliation.
             if (!existingPatient.user_id) {
+                if (!callerIsStaff) {
+                    return { success: false, error: 'Entre em contato com a equipe para vincular seu cadastro com seguranca.' };
+                }
                 console.log('Patient is unlinked. Claiming for authenticated user');
 
                 const updateData: any = {
@@ -355,12 +343,15 @@ export async function createPatientRecord(patientData: Partial<Patient>): Promis
                     consent_source: patientData.consentSource || existingPatient.consent_source,
                 };
 
-                const { error: updateError } = await adminSupabase
+                const { data: linkedPatient, error: updateError } = await adminSupabase
                     .from('patients')
                     .update(updateData)
-                    .eq('id', existingPatient.id);
+                    .eq('id', existingPatient.id)
+                    .is('user_id', null)
+                    .select('id')
+                    .maybeSingle();
 
-                if (updateError) {
+                if (updateError || !linkedPatient) {
                     console.error('Error claiming patient:', updateError);
                     return { success: false, error: 'Erro ao vincular paciente existente.' };
                 }
@@ -395,7 +386,21 @@ export async function createPatientRecord(patientData: Partial<Patient>): Promis
     // Default gamification if needed — só staff pode definir (paciente não escolhe os próprios pontos)
     if (callerIsStaff && patientData.gamification) dbInsert.gamification = patientData.gamification;
 
-    const { data, error } = await supabase
+    // A consumed invite is authoritative; editable auth metadata and the
+    // browser's subscription object are not proof of entitlement.
+    if (!callerIsStaff) {
+        const { data: invite, error: inviteError } = await adminSupabase.from('invite_tokens')
+            .select('plan').eq('used_by', auth.userId).not('used_at', 'is', null)
+            .order('used_at', { ascending: false }).limit(1).maybeSingle();
+        if (inviteError) return { success: false, error: 'Nao foi possivel verificar seu convite.' };
+        dbInsert.plan = invite && ['premium', 'vip'].includes(invite.plan) ? invite.plan : 'freemium';
+        dbInsert.status = 'active';
+    } else {
+        const plan = patientData.subscription?.plan;
+        if (plan && ['freemium', 'premium', 'vip'].includes(plan)) dbInsert.plan = plan;
+    }
+
+    const { data, error } = await adminSupabase
         .from('patients')
         .insert(dbInsert)
         .select()

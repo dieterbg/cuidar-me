@@ -4,6 +4,7 @@ import {
     getStepMessage,
     processStepResponse,
 } from '@/ai/onboarding';
+import { isOptOutMessage, isUrgentMessage } from '@/lib/message-safety';
 
 /**
  * Testes do Onboarding Conversacional via WhatsApp
@@ -38,7 +39,7 @@ describe('Onboarding', () => {
         it('ONB-03: gera mensagem de welcome com nome e plano', () => {
             const msg = getStepMessage('welcome', 'freemium', {}, 'Maria');
             expect(msg).toContain('Maria');
-            expect(msg).toContain('Freemium');
+            expect(msg).toContain('Semente');
             expect(msg).toContain('🌱');
             expect(msg).toContain('Sim');
         });
@@ -51,14 +52,14 @@ describe('Onboarding', () => {
 
         it('ONB-05: gera mensagem complete', () => {
             const msg = getStepMessage('complete', 'freemium', {});
-            expect(msg).toContain('🌅');
-            expect(msg).toContain('cadastro está completo');
+            expect(msg).toContain('Confirmação recebida');
+            expect(msg).toContain('até duas mensagens');
         });
 
         it('complete mostra texto diferente por plano', () => {
-            expect(getStepMessage('complete', 'freemium', { preferredTime: 'morning' })).toContain('Upgrade');
-            expect(getStepMessage('complete', 'premium', { preferredTime: 'morning' })).toContain('Premium');
-            expect(getStepMessage('complete', 'vip', { preferredTime: 'morning' })).toContain('VIP');
+            expect(getStepMessage('complete', 'freemium')).toContain('Semente');
+            expect(getStepMessage('complete', 'premium')).toContain('Premium estiver ativo');
+            expect(getStepMessage('complete', 'vip')).toContain('Concierge estiver ativo');
         });
     });
 
@@ -81,6 +82,17 @@ describe('Onboarding', () => {
         it('ONB-08: welcome — rejeita resposta inválida', () => {
             const result = processStepResponse('welcome', 'xyz', {});
             expect(result.error).toContain('Sim');
+        });
+
+        it.each(['Preciso de ajuda', 'Não recebi', 'Sim, preciso de ajuda'])('pede uma resposta clara para %s', text => {
+            expect(processStepResponse('welcome', text, {}).error).toContain('responda "Sim"');
+        });
+
+        it('aceita pontuação no comando de saída e frases de urgência sem acentos', () => {
+            expect(isOptOutMessage(' SAIR! ')).toBe(true);
+            expect(isOptOutMessage('Quero sair de casa')).toBe(false);
+            expect(isUrgentMessage('nao consigo respirar')).toBe(true);
+            expect(isUrgentMessage('Meu celular apagou')).toBe(false);
         });
 
 

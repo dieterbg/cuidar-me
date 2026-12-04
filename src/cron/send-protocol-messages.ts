@@ -15,6 +15,7 @@ import {
 } from '@/lib/data';
 import { toZonedTime } from 'date-fns-tz';
 import { loggers } from '@/lib/logger';
+import { completePatientProtocol } from '@/lib/protocol-completion';
 
 const logger = loggers.cron;
 
@@ -146,6 +147,7 @@ async function bulkScheduleAllDays(
                     status: 'pending',
                     metadata: {
                         isGamification,
+                        patientProtocolId: patientProtocol.id,
                         protocolId,
                         protocolDay: message.day, // Mantém o day original para metadados
                         protocolWeek: message.week,
@@ -232,6 +234,8 @@ async function bulkScheduleAllDays(
                 status: 'pending',
                 metadata: {
                     isGamification,
+                    patientProtocolId: patientProtocol.id,
+                    protocolId,
                     protocolDay: day,
                     perspective: message.perspective || null,
                     checkinTitle: isGamification ? message.title : null,
@@ -307,7 +311,9 @@ export async function scheduleProtocolMessages(_isPulse: boolean = false): Promi
                 patient:patients (
                     id,
                     full_name,
-                    whatsapp_number
+                    whatsapp_number,
+                    status,
+                    whatsapp_opted_out_at
                 ),
                 protocol:protocols (
                     id,
@@ -349,64 +355,16 @@ export async function scheduleProtocolMessages(_isPulse: boolean = false): Promi
                 isFastTrack
             });
 
-            // ── Verificar se completou o protocolo ──
-            if (currentDay > durationDays) {
-                logger.info('Protocol completed', { patientId: patientProtocol.patient.id });
-
-                await supabase
-                    .from('patient_protocols')
-                    .update({
-                        is_active: false,
-                        completed_at: new Date().toISOString()
-                    })
-                    .eq('id', patientProtocol.id);
-
-                // Mensagem de parabéns
-                const congratsTime = brtTime(today, 9);
-                await supabase
-                    .from('scheduled_messages')
-                    .insert({
-                        patient_id: patientProtocol.patient.id,
-                        patient_whatsapp_number: patientProtocol.patient.whatsapp_number,
-                        message_content: `🎉 PARABÉNS! Você completou o ${patientProtocol.protocol.name}! ` +
-                            `Foram ${durationDays} dias de dedicação e crescimento. Estamos muito orgulhosos de você! 💪`,
-                        send_at: congratsTime.toISOString(),
-                        source: 'protocol',
-                        status: 'pending',
-                        metadata: { messageTitle: 'Parabéns - Conclusão de Protocolo' }
-                    });
-
-                // Badge + pontos
-                try {
-                    const { data: patientRow } = await supabase
-                        .from('patients')
-                        .select('total_points, badges')
-                        .eq('id', patientProtocol.patient.id)
-                        .single();
-
-                    if (patientRow) {
-                        const currentBadges: any[] = patientRow.badges || [];
-                        const hasBadge = currentBadges.some((b: any) =>
-                            typeof b === 'string' ? b === 'protocol_complete' : b?.id === 'protocol_complete'
-                        );
-                        await supabase.from('patients').update({
-                            total_points: (patientRow.total_points || 0) + 300,
-                            badges: hasBadge ? currentBadges : [...currentBadges, 'protocol_complete']
-                        }).eq('id', patientProtocol.patient.id);
-                        logger.info('Points and badge granted', { 
-                            patientId: patientProtocol.patient.id, 
-                            points: 300, 
-                            badge: 'protocol_complete' 
-                        });
-                    }
-                } catch (badgeErr) {
-                    logger.error('Erro ao conceder badge', badgeErr, { patientId: patientProtocol.patient.id });
-                }
-
-                messagesScheduled++;
-                protocolsCompleted++;
+            // Also reconciles a final accepted message whose worker crashed
+            // before the completion transaction. It never sends through Twilio.
+            const completion = await completePatientProtocol(supabase, patientProtocol.id);
+            if (completion.queued) messagesScheduled++;
+            if (completion.completed) protocolsCompleted++;
+            if (completion.completed || currentDay > durationDays || completion.reason === 'already_closed') {
                 continue;
             }
+
+            if (patientProtocol.patient?.status !== 'active' || patientProtocol.patient.whatsapp_opted_out_at) continue;
 
             // ── Verificar se já tem mensagens pendentes (já agendado) ──
             const { count: pendingCount } = await supabase
@@ -520,6 +478,8 @@ async function scheduleSingleDay(supabase: any, patientProtocol: any, today: Dat
                 status: 'pending',
                 metadata: {
                     isGamification,
+                    patientProtocolId: patientProtocol.id,
+                    protocolId,
                     protocolDay: currentDay,
                     perspective: message.perspective || null,
                     checkinTitle: isGamification ? message.title : null,

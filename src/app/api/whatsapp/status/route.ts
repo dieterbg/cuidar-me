@@ -15,13 +15,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { validateTwilioWebhook } from '@/lib/twilio';
 import { createServiceRoleClient } from '@/lib/supabase-server-utils';
 import { loggers } from '@/lib/logger';
+import { whatsappDeliveryTransition } from '@/lib/whatsapp-delivery-state';
+import { readTwilioForm, WebhookInputError } from '@/lib/twilio-webhook-input';
 
 const log = loggers.whatsapp;
 
 export async function POST(request: NextRequest) {
     try {
-        const formData = await request.formData();
-        const body = Object.fromEntries(formData.entries()) as Record<string, string>;
+        const body = await readTwilioForm(request);
 
         // Verify signature — same validator as main webhook
         const isValid = await validateTwilioWebhook(request, body);
@@ -38,7 +39,7 @@ export async function POST(request: NextRequest) {
         const messageSid    = body.MessageSid;
         const status        = body.MessageStatus;
         const errorCodeRaw  = body.ErrorCode;
-        const errorCode     = errorCodeRaw ? parseInt(errorCodeRaw, 10) : null;
+        const errorCode     = /^\d{1,9}$/.test(errorCodeRaw || '') ? Number(errorCodeRaw) : null;
         const errorMessage  = body.ErrorMessage || null;
         const from          = body.From;
         const to            = body.To;
@@ -49,13 +50,28 @@ export async function POST(request: NextRequest) {
 
         const supabase = createServiceRoleClient();
 
-        // Try to link back to scheduled_messages + patient
-        // (scheduled_messages stores the MessageSid in error_info or a dedicated column later)
+        // One transaction checks the SID, current reservation and state transition.
         let scheduledMessageId: string | null = null;
         let patientId: string | null = null;
 
+        const dispatchId = request.nextUrl.searchParams.get('dispatch');
+        const transition = whatsappDeliveryTransition(status);
+        if (transition && dispatchId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dispatchId)) {
+            const { data: dispatch, error: dispatchError } = await supabase.rpc('apply_whatsapp_delivery', {
+                p_dispatch_id: dispatchId, p_sid: messageSid, p_state: transition, p_error_code: errorCode,
+            });
+            if (dispatchError) throw dispatchError;
+            if (dispatch?.outcome === 'mismatch') {
+                return new NextResponse('MessageSid mismatch', { status: 409 });
+            }
+            if (dispatch?.outcome === 'matched') {
+                patientId = dispatch.patient_id;
+                scheduledMessageId = dispatch.scheduled_message_id;
+            }
+        }
+
         // Best-effort lookup by to_number in recent messages
-        if (to) {
+        if (to && !patientId) {
             const whatsappNumber = to.replace('whatsapp:', '');
             const { data: patient } = await supabase
                 .from('patients')
@@ -81,6 +97,7 @@ export async function POST(request: NextRequest) {
 
         if (insertError) {
             log.error('Failed to persist twilio webhook', insertError, { messageSid, status });
+            return new NextResponse('Unable to persist delivery status', { status: 503 });
         }
 
         // Alert on known problematic error codes
@@ -105,6 +122,7 @@ export async function POST(request: NextRequest) {
         // Twilio expects a 200 quickly
         return new NextResponse('OK', { status: 200 });
     } catch (err: any) {
+        if (err instanceof WebhookInputError) return new NextResponse(err.message, { status: err.status });
         log.error('Status callback handler crashed', err);
         return new NextResponse('Internal Error', { status: 500 });
     }

@@ -1,4 +1,4 @@
-'use server';
+// Internal handler; the authenticated incoming worker is the entry point.
 
 import { SupabaseClient } from '@supabase/supabase-js';
 import { sendWhatsappMessage } from '@/lib/twilio';
@@ -33,7 +33,7 @@ Estou aqui para te ajudar a ter uma vida mais saudável. Como você está no pla
 ⚠️ **Dica Importante:** Para eu conseguir te ajudar melhor, preciso que você complete seu perfil no nosso site:
 https://clinicadornelles.com.br/portal/profile
 
-Quer conhecer nossos planos Premium com nutricionista e protocolos personalizados? Digite *PLANOS* a qualquer momento.`;
+Se quiser conhecer os planos de acompanhamento, acesse https://www.clinicadornelles.com.br/portal/plans.`;
         }
 
         // 2. Lógica para PREMIUM / VIP
@@ -51,7 +51,7 @@ Quer conhecer nossos planos Premium com nutricionista e protocolos personalizado
 
 Sou sua assistente de saúde pessoal e vou te acompanhar no seu protocolo **${activeProtocol.protocol.name}**. 🚀
 
-Vou te mandar lembretes, dicas e tarefas diárias para garantir que você alcance seus objetivos.
+Você receberá mensagens de acompanhamento ao longo de cada semana.
 
 Para começarmos bem, certifique-se de que seu perfil está completo no site:
 https://clinicadornelles.com.br/portal/profile
@@ -60,31 +60,31 @@ Vamos juntos nessa jornada! 💪`;
             } else {
                 message = `Olá ${patient.fullName.split(' ')[0]}! 👋 Bem-vindo(a) ao Cuidar.me Premium! 🌟
 
-Sou sua assistente de saúde pessoal. Vi que você ainda não escolheu seu protocolo de saúde.
+Sou sua assistente de saúde pessoal. A clínica ainda precisa ativar seu protocolo.
 
-Por favor, acesse o portal para selecionar o melhor programa para você:
-https://clinicadornelles.com.br/portal/journey
-
-Assim que você escolher, começaremos nosso acompanhamento diário! 😉`;
+Você pode acompanhar a situação do seu protocolo no portal:
+https://www.clinicadornelles.com.br/portal/journey`;
             }
         }
 
         // Enviar mensagem
-        await sendWhatsappMessage(patient.whatsappNumber, message);
+        const sent = await sendWhatsappMessage(patient.whatsappNumber, message);
+        if (!sent) return { success: false, error: 'Welcome message was not accepted' };
 
         // Registrar mensagem no histórico
-        await supabase.from('messages').insert({
+        const { error: historyError } = await supabase.from('messages').insert({
             patient_id: patient.id,
             sender: 'system',
             text: message,
         });
+        if (historyError) throw historyError;
 
         return { success: true };
 
-    } catch (error: any) {
-        loggers.ai.error('[WelcomeHandler] Error sending welcome message', error, {
+    } catch {
+        loggers.ai.error('[WelcomeHandler] Error sending welcome message', {
             patientId: patient.id,
         });
-        return { success: false, error: error.message };
+        return { success: false, error: 'Welcome message processing failed' };
     }
 }

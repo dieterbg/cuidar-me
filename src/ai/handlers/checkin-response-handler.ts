@@ -1,13 +1,25 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { sendWhatsappMessage } from '@/lib/twilio';
+import { sendRecordedReply } from '@/lib/whatsapp-reply';
 import type { Perspective } from '@/lib/types';
 import { loggers } from '@/lib/logger';
 import { calculateLevel } from '@/lib/level-system';
+import { isWeeklyProtocolCheckin } from '@/lib/checkin-context';
 import {
     buildWeeklyStarProgress,
     calculateWeeklyScore,
     getWeeklyProtocolProfile
 } from '@/lib/data';
+
+async function saveWeeklyGamification(supabase: SupabaseClient, patientId: string, previous: any, updated: any, weightKg?: number) {
+    const { data, error } = await supabase.rpc('commit_patient_gamification', {
+        p_patient_id: patientId,
+        p_expected: previous ?? null,
+        p_updated: updated,
+        p_clear_checkin: true,
+        ...(weightKg === undefined ? {} : { p_weight_kg: weightKg }),
+    });
+    if (error || data !== true) throw new Error('Weekly state changed concurrently or could not be saved');
+}
 
 /**
  * Processa resposta de check-in de gamificação.
@@ -59,10 +71,7 @@ export async function processCheckinResponse(
             weightValue = num;
         } else {
             const retryMsg = 'Por favor, informe seu peso em kg (ex: 85).';
-            await sendWhatsappMessage(whatsappNumber, retryMsg);
-            await supabase.from('messages').insert({
-                patient_id: patient.id, sender: 'system', text: retryMsg,
-            });
+            await sendRecordedReply(supabase, patient.id, whatsappNumber, retryMsg);
             return { processed: true };
         }
     }
@@ -74,10 +83,7 @@ export async function processCheckinResponse(
             if (words.length === 1 && messageText.trim().length === 1) {
                 const options = category === 'yesno' ? 'A ou B' : 'A, B ou C';
                 const retryMsg = `Responda apenas com a letra: ${options}`;
-                await sendWhatsappMessage(whatsappNumber, retryMsg);
-                await supabase.from('messages').insert({
-                    patient_id: patient.id, sender: 'system', text: retryMsg,
-                });
+                await sendRecordedReply(supabase, patient.id, whatsappNumber, retryMsg);
                 return { processed: true };
             }
             
@@ -107,38 +113,28 @@ export async function processCheckinResponse(
         if (result.success) {
             if (weightValue) {
                 const { addHealthMetricRecord } = await import('@/lib/health-metrics-store');
-                await addHealthMetricRecord(patient.id, { weight: weightValue }, supabase);
+                const metric = await addHealthMetricRecord(patient.id, { weight: weightValue }, supabase);
+                if (!metric.success) throw new Error('Check-in weight was not saved');
             }
 
             const emoji = EMOJI[perspective];
             const msg = result.message || `✅ +${points} pontos ${emoji}`;
-            await sendWhatsappMessage(whatsappNumber, msg);
-            await supabase.from('messages').insert({
-                patient_id: patient.id, sender: 'system', text: msg,
-            });
+            await sendRecordedReply(supabase, patient.id, whatsappNumber, msg);
             return { processed: true };
         }
 
-        // Rate limit ou outro erro → informa e consome
-        if (result.message) {
-            await sendWhatsappMessage(whatsappNumber, result.message);
-            await supabase.from('messages').insert({
-                patient_id: patient.id, sender: 'system', text: result.message,
-            });
-        }
-        return { processed: true };
+        // This internal points API reports storage/CAS failures, not a cooldown.
+        throw new Error('Check-in points were not confirmed');
     }
 
     // B em yesno = 0 pontos mas registra e encerra pendência
     if ((category === 'yesno') && letter === 'B') {
         const msg = '📝 Registrado! Planejar faz toda diferença. 💪';
-        await sendWhatsappMessage(whatsappNumber, msg);
-        await supabase.from('messages').insert({
-            patient_id: patient.id, sender: 'system', text: msg,
-        });
-        await supabase.from('patients').update({
+        const { error: contextError } = await supabase.from('patients').update({
             last_checkin_type: null, last_checkin_at: null,
         }).eq('id', patient.id);
+        if (contextError) throw new Error('Check-in context was not saved');
+        await sendRecordedReply(supabase, patient.id, whatsappNumber, msg);
         return { processed: true };
     }
 
@@ -160,34 +156,32 @@ async function processWeeklyProtocolCheckin(
         const weightKg = extractNumber(messageText);
         if (!weightKg || weightKg < 30 || weightKg > 300) {
             const retryMsg = 'Para registrar seu peso semanal, responda apenas com o número em kg (ex: 85).';
-            await sendWhatsappMessage(whatsappNumber, retryMsg);
-            await supabase.from('messages').insert({
-                patient_id: patient.id,
-                sender: 'system',
-                text: retryMsg,
-            });
+            await sendRecordedReply(supabase, patient.id, whatsappNumber, retryMsg);
             return { processed: true };
         }
 
-        const { data: activeProtocol } = await supabase
+        const { data: activeProtocol, error: protocolError } = await supabase
             .from('patient_protocols')
             .select('protocol_id, current_day, protocols:protocol_id(id, name, duration_days)')
             .eq('patient_id', patient.id)
             .eq('is_active', true)
-            .single();
+            .maybeSingle();
+        if (protocolError) throw new Error('Weekly protocol context is unavailable');
 
         const protocolId = (activeProtocol as any)?.protocol_id
             || (activeProtocol as any)?.protocols?.id
             || patient.protocol?.protocolId
             || '';
+        if (!protocolId) throw new Error('Weekly protocol context is missing');
         const week = parseWeekFromCheckin(checkinType)
             || Math.max(1, Math.ceil(((activeProtocol as any)?.current_day || 1) / 7));
 
-        const { data: patientRow } = await supabase
+        const { data: patientRow, error: patientError } = await supabase
             .from('patients')
             .select('gamification')
             .eq('id', patient.id)
             .single();
+        if (patientError || !patientRow) throw new Error('Weekly patient state is unavailable');
 
         const currentGamification = ((patientRow as any)?.gamification || {}) as any;
         const weeklyProtocolScores = {
@@ -204,29 +198,15 @@ async function processWeeklyProtocolCheckin(
             weightAnsweredAt: new Date().toISOString(),
         };
 
-        await supabase.from('health_metrics').insert({
-            patient_id: patient.id,
-            date: new Date().toISOString().split('T')[0],
-            weight_kg: weightKg,
-        });
-
-        await supabase.from('patients').update({
-            gamification: {
+        await saveWeeklyGamification(supabase, patient.id, (patientRow as any)?.gamification, {
+                totalPoints: currentGamification.totalPoints ?? patient.gamification?.totalPoints ?? 0,
                 ...currentGamification,
                 weeklyProtocolScores,
-            },
-            last_checkin_type: null,
-            last_checkin_at: null,
-        }).eq('id', patient.id);
+        }, weightKg);
 
         const profile = getWeeklyProtocolProfile(protocolId);
         const confirmation = `Peso de ${formatWeight(weightKg)} kg registrado com sucesso no protocolo ${profile.shortName}! 💪`;
-        await sendWhatsappMessage(whatsappNumber, confirmation);
-        await supabase.from('messages').insert({
-            patient_id: patient.id,
-            sender: 'system',
-            text: confirmation,
-        });
+        await sendRecordedReply(supabase, patient.id, whatsappNumber, confirmation);
 
         return { processed: true };
     }
@@ -242,34 +222,32 @@ async function processWeeklyProtocolCheckin(
                 'C) Tive dificuldade e quero retomar',
             ].join('\n');
 
-            await sendWhatsappMessage(whatsappNumber, retryMsg);
-            await supabase.from('messages').insert({
-                patient_id: patient.id,
-                sender: 'system',
-                text: retryMsg,
-            });
+            await sendRecordedReply(supabase, patient.id, whatsappNumber, retryMsg);
             return { processed: true };
         }
 
-        const { data: activeProtocol } = await supabase
+        const { data: activeProtocol, error: protocolError } = await supabase
             .from('patient_protocols')
             .select('protocol_id, current_day, protocols:protocol_id(id, name, duration_days)')
             .eq('patient_id', patient.id)
             .eq('is_active', true)
-            .single();
+            .maybeSingle();
+        if (protocolError) throw new Error('Weekly protocol context is unavailable');
 
         const protocolId = (activeProtocol as any)?.protocol_id
             || (activeProtocol as any)?.protocols?.id
             || patient.protocol?.protocolId
             || '';
+        if (!protocolId) throw new Error('Weekly protocol context is missing');
         const week = parseWeekFromCheckin(checkinType)
             || Math.max(1, Math.ceil(((activeProtocol as any)?.current_day || 1) / 7));
 
-        const { data: patientRow } = await supabase
+        const { data: patientRow, error: patientError } = await supabase
             .from('patients')
             .select('gamification, total_points, level, badges')
             .eq('id', patient.id)
             .single();
+        if (patientError || !patientRow) throw new Error('Weekly patient state is unavailable');
 
         const currentGamification = ((patientRow as any)?.gamification || {}) as any;
         const weeklyProtocolScores = {
@@ -282,7 +260,7 @@ async function processWeeklyProtocolCheckin(
         const scoreResult = calculateWeeklyScore({ weightKg, adherence });
         const profile = getWeeklyProtocolProfile(protocolId);
 
-        const previousScore = Number(existingEntry.score || 0);
+        const previousScore = Number(existingEntry.awardedPoints ?? existingEntry.score ?? 0);
         const pointsEarned = Math.max(scoreResult.score - previousScore, 0);
         const currentTotal = Number(currentGamification.totalPoints ?? (patientRow as any)?.total_points ?? 0);
         const updatedTotal = currentTotal + pointsEarned;
@@ -293,6 +271,7 @@ async function processWeeklyProtocolCheckin(
             protocolId,
             week,
             score: scoreResult.score,
+            awardedPoints: Math.max(previousScore, scoreResult.score),
             band: scoreResult.band,
             label: scoreResult.label,
             adherence,
@@ -300,7 +279,7 @@ async function processWeeklyProtocolCheckin(
         };
 
         const completedWeeks = Object.values(weeklyProtocolScores)
-            .filter((entry: any) => entry?.protocolId === protocolId)
+            .filter((entry: any) => entry?.protocolId === protocolId && Number.isFinite(entry.score))
             .length;
 
         const currentBadges = normalizeBadgeIds(currentGamification.badges || (patientRow as any)?.badges || []);
@@ -317,21 +296,14 @@ async function processWeeklyProtocolCheckin(
             perspectives: buildWeeklyStarProgress(protocolId, week, adherence),
         };
 
-        await supabase.from('patients').update({
-            gamification: {
+        await saveWeeklyGamification(supabase, patient.id, (patientRow as any)?.gamification, {
                 ...currentGamification,
                 totalPoints: updatedTotal,
                 level: updatedLevel,
                 badges: updatedBadges,
                 weeklyProtocolScores,
                 weeklyProgress,
-            },
-            total_points: updatedTotal,
-            level: updatedLevel,
-            badges: updatedBadges,
-            last_checkin_type: null,
-            last_checkin_at: null,
-        }).eq('id', patient.id);
+        });
 
         let adherenceLabel = 'Consistente';
         if (adherence === 'B') adherenceLabel = 'Oscilou, mas manteve parte do plano';
@@ -347,12 +319,7 @@ async function processWeeklyProtocolCheckin(
             newBadges.length > 0 ? `Nova conquista: ${newBadges.join(', ')}` : null,
         ].filter(Boolean).join('\n');
 
-        await sendWhatsappMessage(whatsappNumber, confirmation);
-        await supabase.from('messages').insert({
-            patient_id: patient.id,
-            sender: 'system',
-            text: confirmation,
-        });
+        await sendRecordedReply(supabase, patient.id, whatsappNumber, confirmation);
 
         return { processed: true };
     }
@@ -373,43 +340,41 @@ async function processWeeklyProtocolCheckin(
             'C) tive dificuldade e quero retomar',
         ].join('\n');
 
-        await sendWhatsappMessage(whatsappNumber, retryMsg);
-        await supabase.from('messages').insert({
-            patient_id: patient.id,
-            sender: 'system',
-            text: retryMsg,
-        });
+        await sendRecordedReply(supabase, patient.id, whatsappNumber, retryMsg);
         return { processed: true };
     }
 
-    const { data: activeProtocol } = await supabase
+    const { data: activeProtocol, error: protocolError } = await supabase
         .from('patient_protocols')
         .select('protocol_id, current_day, protocols:protocol_id(id, name, duration_days)')
         .eq('patient_id', patient.id)
         .eq('is_active', true)
-        .single();
+        .maybeSingle();
+    if (protocolError) throw new Error('Weekly protocol context is unavailable');
 
     const protocolId = (activeProtocol as any)?.protocol_id
         || (activeProtocol as any)?.protocols?.id
         || patient.protocol?.protocolId
         || '';
+    if (!protocolId) throw new Error('Weekly protocol context is missing');
     const week = parseWeekFromCheckin(checkinType)
         || Math.max(1, Math.ceil(((activeProtocol as any)?.current_day || 1) / 7));
     const scoreResult = calculateWeeklyScore({ weightKg, adherence });
     const profile = getWeeklyProtocolProfile(protocolId);
 
-    const { data: patientRow } = await supabase
+    const { data: patientRow, error: patientError } = await supabase
         .from('patients')
         .select('gamification, total_points, level, badges')
         .eq('id', patient.id)
         .single();
+    if (patientError || !patientRow) throw new Error('Weekly patient state is unavailable');
 
     const currentGamification = ((patientRow as any)?.gamification || {}) as any;
     const weeklyProtocolScores = {
         ...(currentGamification.weeklyProtocolScores || {}),
     };
     const weeklyKey = `${protocolId}:week:${week}`;
-    const previousScore = Number(weeklyProtocolScores[weeklyKey]?.score || 0);
+    const previousScore = Number(weeklyProtocolScores[weeklyKey]?.awardedPoints ?? weeklyProtocolScores[weeklyKey]?.score ?? 0);
     const pointsEarned = Math.max(scoreResult.score - previousScore, 0);
     const currentTotal = Number(currentGamification.totalPoints ?? (patientRow as any)?.total_points ?? 0);
     const updatedTotal = currentTotal + pointsEarned;
@@ -419,6 +384,7 @@ async function processWeeklyProtocolCheckin(
         protocolId,
         week,
         score: scoreResult.score,
+        awardedPoints: Math.max(previousScore, scoreResult.score),
         band: scoreResult.band,
         label: scoreResult.label,
         adherence,
@@ -427,7 +393,7 @@ async function processWeeklyProtocolCheckin(
     };
 
     const completedWeeks = Object.values(weeklyProtocolScores)
-        .filter((entry: any) => entry?.protocolId === protocolId)
+        .filter((entry: any) => entry?.protocolId === protocolId && Number.isFinite(entry.score))
         .length;
 
     const currentBadges = normalizeBadgeIds(currentGamification.badges || (patientRow as any)?.badges || []);
@@ -444,27 +410,14 @@ async function processWeeklyProtocolCheckin(
         perspectives: buildWeeklyStarProgress(protocolId, week, adherence),
     };
 
-    await supabase.from('health_metrics').insert({
-        patient_id: patient.id,
-        date: new Date().toISOString().split('T')[0],
-        weight_kg: weightKg,
-    });
-
-    await supabase.from('patients').update({
-        gamification: {
+    await saveWeeklyGamification(supabase, patient.id, (patientRow as any)?.gamification, {
             ...currentGamification,
             totalPoints: updatedTotal,
             level: updatedLevel,
             badges: updatedBadges,
             weeklyProtocolScores,
             weeklyProgress,
-        },
-        total_points: updatedTotal,
-        level: updatedLevel,
-        badges: updatedBadges,
-        last_checkin_type: null,
-        last_checkin_at: null,
-    }).eq('id', patient.id);
+    }, weightKg);
 
     const confirmation = [
         `Check-in semanal registrado - ${profile.shortName}.`,
@@ -476,19 +429,11 @@ async function processWeeklyProtocolCheckin(
         newBadges.length > 0 ? `Nova conquista: ${newBadges.join(', ')}` : null,
     ].filter(Boolean).join('\n');
 
-    await sendWhatsappMessage(whatsappNumber, confirmation);
-    await supabase.from('messages').insert({
-        patient_id: patient.id,
-        sender: 'system',
-        text: confirmation,
-    });
+    await sendRecordedReply(supabase, patient.id, whatsappNumber, confirmation);
 
     return { processed: true };
 }
 
-function isWeeklyProtocolCheckin(type: string): boolean {
-    return type.includes('Check-in Semanal') || type.includes('Pesagem Semanal') || type.includes('Adesão Semanal');
-}
 
 function parseWeekFromCheckin(type: string): number | null {
     const match = type.match(/Semana\s+(\d+)/i);

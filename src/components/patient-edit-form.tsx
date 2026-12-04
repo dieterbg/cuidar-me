@@ -1,5 +1,6 @@
 
 "use client";
+import { requestWhatsAppWelcome } from '@/lib/onboarding-status';
 
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -193,30 +194,10 @@ export function PatientEditForm({ patient, onSave, context, step = 'all' }: Pati
         });
 
         if (isActivating) {
-          console.log('[PatientEditForm] Admin activating patient, triggering onboarding...');
-          toast({
-            title: "📱 Iniciando Onboarding...",
-            description: "Enviando mensagem de boas-vindas via WhatsApp.",
-          });
-
           // Await to ensure it reaches the server before parent onSave() potentially unmounts
           try {
-            const response = await fetch('/api/onboarding/initiate', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ patientId: patient.id }),
-            });
-
-            if (response.ok) {
-              toast({
-                title: "✅ Onboarding Enviado!",
-                description: "O paciente recebeu a mensagem inicial.",
-                className: "bg-green-50 border-green-200 text-green-800"
-              });
-            } else {
-              const errData = await response.json();
-              throw new Error(errData.error || 'Falha no servidor ao iniciar onboarding.');
-            }
+            const description = await requestWhatsAppWelcome(patient.id);
+            toast({ title: 'Boas-vindas no WhatsApp', description });
           } catch (err: any) {
             console.error('Failed to initiate onboarding (admin):', err);
             toast({

@@ -1,5 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { sendWhatsappMessage } from '@/lib/twilio';
+import { sendRecordedReply } from '@/lib/whatsapp-reply';
 
 /**
  * Processa check-ins de protocolo + Gamificação
@@ -31,13 +31,14 @@ export async function handleProtocolGamification(
     const allMessages = [...gamificationMessages, ...(protocolData?.messages || [])];
 
     // 1. Buscar a ÚLTIMA mensagem enviada pelo sistema para este paciente
-    const { data: lastSystemMessages } = await supabase
+    const { data: lastSystemMessages, error: historyError } = await supabase
         .from('messages')
         .select('text, metadata')
         .eq('patient_id', patient.id)
         .eq('sender', 'system')
         .order('created_at', { ascending: false })
         .limit(1);
+    if (historyError) throw new Error('Gamification context is unavailable');
 
     const lastMsg = lastSystemMessages?.[0];
     const lastSystemMessageText = lastMsg?.text || '';
@@ -105,10 +106,7 @@ export async function handleProtocolGamification(
                     );
                     console.log(`[PROTOCOL-GAMIFICATION] +${points} pts (${perspective})`);
                 } else {
-                    // Se falhou por cooldown/limite, responde com a mensagem de rate limit!
-                    confirmationMessages.push(result.message);
-                    console.log(`[PROTOCOL-GAMIFICATION] Rate limit hit: ${result.message}`);
-                    totalPointsAwarded += 1; // Hack para garantir que retorne true no final
+                    throw new Error('Gamification points were not confirmed');
                 }
 
                 // ✨ NOVO: Armazenar Dado Estruturado se for Peso ✨
@@ -116,8 +114,8 @@ export async function handleProtocolGamification(
                     const { isValid, value } = processNumericResponse(messageText);
                     if (isValid && value) {
                         const { addHealthMetricRecord } = await import('@/lib/health-metrics-store');
-                        await addHealthMetricRecord(patient.id, { weight: value }, supabase);
-                        console.log(`[PROTOCOL-GAMIFICATION] Weight ${value}kg saved for patient ${patient.id}`);
+                        const metric = await addHealthMetricRecord(patient.id, { weight: value }, supabase);
+                        if (!metric.success) throw new Error('Gamification weight was not saved');
                     }
                 }
             }
@@ -126,12 +124,7 @@ export async function handleProtocolGamification(
 
     if (totalPointsAwarded > 0) {
         const message = confirmationMessages.join('\n');
-        await sendWhatsappMessage(whatsappNumber, message);
-        await supabase.from('messages').insert({
-            patient_id: patient.id,
-            sender: 'system',
-            text: message,
-        });
+        await sendRecordedReply(supabase, patient.id, whatsappNumber, message);
         return true; // Processado
     }
 

@@ -279,7 +279,7 @@ export function buildWeeklySummaryMessage(args: {
     }
 
     const band = args.score >= 95 ? 'excelente' : args.score >= 85 ? 'consistente' : 'retomada';
-    const weightLine = args.weightKg ? `Peso registrado: ${formatWeight(args.weightKg)} kg` : 'Peso registrado: sim';
+    const weightLine = args.weightKg ? `Peso registrado: ${formatWeight(args.weightKg)} kg` : 'Peso ainda nao informado nesta semana';
     const adherenceLine = `Percepcao da semana: ${formatAdherence(args.adherence)}`;
 
     return [
@@ -287,7 +287,8 @@ export function buildWeeklySummaryMessage(args: {
         '',
         weightLine,
         adherenceLine,
-        `Score semanal: ${args.score}/100 (${band})`,
+        `Participacao semanal: ${args.score}/100 (${band})`,
+        'Estrela baseada na sua autopercepcao e no foco do protocolo, nao em uma avaliacao clinica.',
         args.totalPoints !== null && args.totalPoints !== undefined ? `Health Coins acumulados: ${args.totalPoints}` : null,
         '',
         profile.summaryTone,

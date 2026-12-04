@@ -49,11 +49,10 @@ function RootPageContent() {
             <Image src="/logo_v2.svg" alt="Cuidar.me Logo" fill className="object-contain" priority />
           </div>
           <h1 className="text-4xl font-bold tracking-tight text-foreground max-w-lg leading-tight">
-            Sua saúde acompanhada todos os dias — direto no seu WhatsApp.
+            Seu acompanhamento de saúde, direto no WhatsApp.
           </h1>
           <p className="mt-6 text-lg text-muted-foreground max-w-md mx-auto">
-            Receba check-ins do seu médico, registre seus hábitos em 30 segundos e nunca mais se
-            sinta sozinho entre as consultas.
+            Com um protocolo ativo, receba check-ins semanais e acompanhe seu progresso entre as consultas.
           </p>
         </div>
 
@@ -149,7 +148,7 @@ function RootPageContent() {
                     Não foi possível concluir a autenticação. Tente entrar novamente.
                   </p>
                 )}
-                <Tabs defaultValue="login" className="w-full">
+                <Tabs defaultValue={searchParams.get('modo') === 'cadastro' ? 'register' : 'login'} className="w-full">
                   <TabsList className="grid w-full grid-cols-2 mb-6 h-12 rounded-xl bg-muted/30 p-1">
                     <TabsTrigger
                       value="login"

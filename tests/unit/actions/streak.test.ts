@@ -7,6 +7,11 @@ const mockContainer = { supabase: null as any };
 vi.mock('@/lib/supabase-server', () => ({
     createClient: vi.fn(() => mockContainer.supabase),
 }));
+vi.mock('@/lib/supabase-server-utils', () => ({ createServiceRoleClient: () => mockContainer.supabase }));
+vi.mock('@/lib/authz', () => ({
+    getAuthenticatedUserAndRole: vi.fn(async () => ({ userId: 'user-1', role: 'paciente' })),
+    requireStaff: vi.fn(async () => ({ userId: 'staff-1', role: 'admin' })),
+}));
 
 vi.mock('next/cache', () => ({
     revalidatePath: vi.fn(),
@@ -70,6 +75,7 @@ describe('Server Action: Streak', () => {
         const sb = createMockSupabase();
         mockContainer.supabase = sb.mock;
         mockFrom = sb.mockFrom;
+        sb.mock.rpc.mockResolvedValue({ data: true, error: null });
     });
 
     // =================================================================
