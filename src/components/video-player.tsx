@@ -1,51 +1,16 @@
 
 "use client";
 
-import type { Video, SentVideo } from '@/lib/types';
+import type { Video } from '@/lib/types';
 import { Button } from './ui/button';
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from './ui/card';
-import { ArrowLeft, ThumbsDown, ThumbsUp } from 'lucide-react';
-import { useToast } from '@/hooks/use-toast';
-import { updateSentVideoFeedback } from '@/ai/actions/videos';
-import { useAuth } from '@/hooks/use-auth';
-
-// O vídeo pode ser um Video (do catálogo) ou um SentVideo (com feedback)
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { ArrowLeft } from 'lucide-react';
 type VideoPlayerProps = {
-  video: Video & Partial<SentVideo>;
+  video: Video;
   onBack: () => void;
-  showFeedback?: boolean;
 }
 
-export function VideoPlayer({ video, onBack, showFeedback = true }: VideoPlayerProps) {
-  const { toast } = useToast();
-  const { user } = useAuth();
-
-  const handleFeedback = async (feedback: 'liked' | 'disliked') => {
-    // A função de feedback só deve ser chamada se for um vídeo enviado (que tem um ID de `SentVideo`)
-    if (!user?.id || !video.id) {
-      toast({
-        variant: "destructive",
-        title: "Erro",
-        description: "Não foi possível registrar o feedback. Usuário não autenticado ou vídeo inválido.",
-      });
-      return;
-    }
-
-    try {
-      await updateSentVideoFeedback(user.id, video.id, feedback);
-      toast({
-        title: "Feedback Registrado!",
-        description: `Obrigado! Você marcou o vídeo como "${feedback === 'liked' ? 'Gostei' : 'Não Gostei'}".`,
-      });
-    } catch (error: any) {
-      toast({
-        variant: "destructive",
-        title: "Erro ao registrar feedback",
-        description: error.message,
-      });
-    }
-  }
-
+export function VideoPlayer({ video, onBack }: VideoPlayerProps) {
   // Extrai o ID do vídeo de uma URL do YouTube
   const getYouTubeId = (url: string) => {
     const regExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|\&v=)([^#\&\?]*).*/;
@@ -86,24 +51,6 @@ export function VideoPlayer({ video, onBack, showFeedback = true }: VideoPlayerP
             <CardTitle className="text-2xl mb-2">{video.title}</CardTitle>
             <CardDescription>{video.description}</CardDescription>
           </CardContent>
-          {showFeedback && video.sentAt && (
-            <CardFooter className="bg-muted/50 p-4 flex flex-col sm:flex-row items-start sm:items-center sm:justify-between gap-4">
-              <div>
-                <h3 className="font-semibold text-sm mb-1">Este conteúdo foi útil?</h3>
-                <p className="text-xs text-muted-foreground">Seu feedback nos ajuda a selecionar os melhores vídeos para você.</p>
-              </div>
-              <div className="flex gap-2 shrink-0">
-                <Button variant="outline" onClick={() => handleFeedback('liked')}>
-                  <ThumbsUp className="mr-2 h-4 w-4" />
-                  Gostei
-                </Button>
-                <Button variant="outline" onClick={() => handleFeedback('disliked')}>
-                  <ThumbsDown className="mr-2 h-4 w-4" />
-                  Não Gostei
-                </Button>
-              </div>
-            </CardFooter>
-          )}
         </Card>
       </div>
     </div>

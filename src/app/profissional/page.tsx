@@ -90,11 +90,14 @@ const StaffLoginForm: FC = () => {
             </div>
             <Button
                 type="submit"
-                className="w-full h-12 text-base rounded-xl bg-brand hover:bg-brand-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
+                className="w-full h-12 text-base rounded-xl bg-brand-action text-white hover:bg-brand-action-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
                 disabled={isPending}
             >
                 {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : 'Acessar Painel'}
             </Button>
+            <Link className="inline-block text-sm font-medium text-brand-action underline underline-offset-4" href="/recuperar-senha">
+                Esqueci minha senha
+            </Link>
 
             <div className="relative my-4">
                 <div className="absolute inset-0 flex items-center">
@@ -189,7 +192,7 @@ const StaffRegisterForm: FC = () => {
             </p>
             <Button
                 type="submit"
-                className="w-full h-12 text-base rounded-xl bg-brand hover:bg-brand-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
+                className="w-full h-12 text-base rounded-xl bg-brand-action text-white hover:bg-brand-action-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
                 disabled={isPending}
             >
                 {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : 'Solicitar Acesso'}

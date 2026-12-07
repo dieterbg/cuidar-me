@@ -76,7 +76,7 @@ function AttentionBox({ patient, onResolve, onUseReply, isResolving, canResolve,
                 {!conciergeDeadline && <Button size="sm" onClick={() => onUseReply(aiSuggestedReply)} disabled={!canUseReply}>
                     Usar como rascunho
                 </Button>}
-                <Button size="sm" variant="ghost" onClick={onResolve} disabled={isResolving || !canResolve || !patient.attentionRequest.id}>
+                <Button type="button" size="sm" variant="ghost" onClick={onResolve} disabled={isResolving || !canResolve || !patient.attentionRequest.id}>
                     {isResolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle className="h-4 w-4" />}
                     {conciergeDeadline ? 'Registrar check-in realizado' : 'Resolver este alerta'}
                 </Button>

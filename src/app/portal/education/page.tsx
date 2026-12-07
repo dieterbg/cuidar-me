@@ -3,16 +3,15 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { PlayCircle, Clock, BookOpen, Filter, Loader2, Lock } from 'lucide-react';
+import { PlayCircle, BookOpen, Filter, Loader2 } from 'lucide-react';
 import Image from 'next/image';
 import { getVideos } from '@/ai/actions/videos';
-import { useAuth } from '@/hooks/use-auth';
 import type { Video } from '@/lib/types';
 import { VideoPlayer } from '@/components/video-player';
 import { cn } from '@/lib/utils';
 
 export default function EducationPage() {
-  const { profile } = useAuth();
+  const [loadError, setLoadError] = useState(false);
   const [videos, setVideos] = useState<Video[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeCategory, setActiveCategory] = useState('Todos');
@@ -24,7 +23,7 @@ export default function EducationPage() {
         const fetchedVideos = await getVideos();
         setVideos(fetchedVideos);
       } catch (error) {
-        console.error("Failed to load videos", error);
+        setLoadError(true);
       } finally {
         setLoading(false);
       }
@@ -61,14 +60,6 @@ export default function EducationPage() {
     return filtered;
   }, [videos, activeCategory]);
 
-  // Check if user has access to the video based on their plan
-  const canAccessVideo = (video: Video) => {
-    // TODO: Implement plan-based access control properly when profile type is fixed
-    // if (!profile || !profile.plan) return false;
-    // if (!video.plans || video.plans.length === 0) return true;
-    // return video.plans.includes(profile.plan);
-    return true;
-  };
 
   if (selectedVideo) {
     return (
@@ -77,7 +68,6 @@ export default function EducationPage() {
           <VideoPlayer
             video={selectedVideo}
             onBack={() => setSelectedVideo(null)}
-            showFeedback={true}
           />
         </div>
       </div>
@@ -105,6 +95,8 @@ export default function EducationPage() {
           <div className="flex justify-center py-20">
             <Loader2 className="h-10 w-10 animate-spin text-primary" />
           </div>
+        ) : loadError ? (
+          <p role="alert">Não foi possível carregar os vídeos. Atualize a página para tentar novamente.</p>
         ) : (
           <>
             {/* GAMIFICATION PILLARS FILTERS */}
@@ -112,6 +104,8 @@ export default function EducationPage() {
               {gamificationPillars.map(pillar => (
                 <button
                   key={pillar.id}
+                  type="button"
+                  aria-pressed={activeCategory === pillar.id}
                   onClick={() => setActiveCategory(pillar.id)}
                   className={cn(
                     "flex items-center gap-2 px-4 py-2 rounded-full text-sm font-medium transition-all whitespace-nowrap border",
@@ -129,26 +123,23 @@ export default function EducationPage() {
             {/* VIDEOS GRID */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {filteredVideos.map((video) => {
-                const hasAccess = canAccessVideo(video);
                 const pillar = normalizeCategory(video.category || '');
                 const pillarColor = gamificationPillars.find(p => p.id === pillar)?.color || 'bg-secondary/10 text-secondary-foreground';
 
                 return (
                   <Card
                     key={video.id}
-                    onClick={() => hasAccess && setSelectedVideo(video)}
-                    className={cn(
-                      "bg-card/80 backdrop-blur-sm border-border/60 shadow-sm transition-all duration-300 group overflow-hidden flex flex-col h-full",
-                      hasAccess ? "hover:shadow-lg cursor-pointer hover:border-primary/50" : "opacity-70 grayscale-[0.5]"
-                    )}
+                    className="relative bg-card/80 border-border/60 shadow-sm transition-shadow group overflow-hidden hover:shadow-lg"
                   >
+                    <button type="button" onClick={() => setSelectedVideo(video)}
+                      aria-label={video.title} className="absolute inset-0 z-10 w-full focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-action" />
                     <div className="relative aspect-video bg-muted flex items-center justify-center overflow-hidden">
                       {video.thumbnail_url ? (
                         <Image
                           src={video.thumbnail_url}
-                          alt={video.title}
+                          alt=""
                           fill
-                          className={cn("object-cover transition-transform duration-500", hasAccess && "group-hover:scale-105")}
+                          className="object-cover transition-transform duration-500 group-hover:scale-105"
                         />
                       ) : (
                         <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-secondary/10" />
@@ -156,26 +147,16 @@ export default function EducationPage() {
 
                       <div className="absolute inset-0 bg-black/10 group-hover:bg-black/20 transition-colors" />
 
-                      {hasAccess ? (
-                        <PlayCircle className="w-12 h-12 text-white/90 drop-shadow-lg group-hover:scale-110 transition-all relative z-10" />
-                      ) : (
-                        <div className="bg-background/80 backdrop-blur p-2 rounded-full z-10">
-                          <Lock className="w-6 h-6 text-muted-foreground" />
-                        </div>
-                      )}
+                      <PlayCircle aria-hidden className="w-12 h-12 text-white drop-shadow-lg relative" />
                     </div>
                     <CardContent className="p-4 flex-1 flex flex-col">
                       <div className="mb-2 flex justify-between items-start">
                         <Badge variant="secondary" className={cn("text-[10px] px-2 py-0.5 font-normal border-0", pillarColor)}>
                           {pillar}
                         </Badge>
-                        {!hasAccess && (
-                          <Badge variant="outline" className="text-[10px] border-amber-200 text-amber-700 bg-amber-50">
-                            Upgrade
-                          </Badge>
-                        )}
+
                       </div>
-                      <h3 className={cn("font-bold text-lg leading-tight mb-2 transition-colors", hasAccess && "group-hover:text-primary")}>
+                      <h3 className="font-bold text-lg leading-tight mb-2">
                         {video.title}
                       </h3>
                       <p className="text-sm text-muted-foreground line-clamp-2 flex-1">

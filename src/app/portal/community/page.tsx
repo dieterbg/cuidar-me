@@ -10,7 +10,7 @@ import { MessageSquare, Heart, Share2, Search, Plus, Users, Loader2, Pin } from 
 import { Skeleton } from '@/components/ui/skeleton';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
-import { getCommunityTopics, createCommunityTopic, ensureCommunityUsername } from '@/ai/actions-extended';
+import { getCommunityTopics, createCommunityTopic } from '@/ai/actions-extended';
 import type { CommunityTopic } from '@/lib/types';
 import {
   Dialog,
@@ -28,7 +28,7 @@ import { ptBR } from 'date-fns/locale';
 import { cn } from '@/lib/utils';
 
 export default function CommunityPage() {
-  const { user, profile } = useAuth();
+  const { user } = useAuth();
   const { toast } = useToast();
   const [topics, setTopics] = useState<CommunityTopic[]>([]);
   const [loading, setLoading] = useState(true);
@@ -58,7 +58,7 @@ export default function CommunityPage() {
       const fetchedTopics = await getCommunityTopics();
       setTopics(fetchedTopics);
     } catch (error) {
-      console.error("Failed to fetch topics", error);
+      toast({ variant: 'destructive', title: 'Não foi possível carregar os tópicos.' });
     } finally {
       setLoading(false);
     }
@@ -74,26 +74,11 @@ export default function CommunityPage() {
       return;
     }
 
-    if (!profile) return;
+    if (!user) return;
 
     startCreateTransition(async () => {
       try {
-        // 1. Ensure username
-        const usernameResult = await ensureCommunityUsername(profile.id);
-        if (!usernameResult.success || !usernameResult.username) {
-          throw new Error("Falha ao gerar nome de usuário.");
-        }
-
-        // 2. Create topic
-        // Prepend category to title as a simple way to store it without schema changes for now
-        const finalTitle = `[${newCategory}] ${newTitle}`;
-
-        const result = await createCommunityTopic(
-          profile.id,
-          usernameResult.username,
-          finalTitle,
-          newContent
-        );
+        const result = await createCommunityTopic('[' + newCategory + '] ' + newTitle.trim(), newContent);
 
         if (result.success) {
           toast({ title: "Tópico criado!", description: "Sua mensagem foi postada na comunidade." });

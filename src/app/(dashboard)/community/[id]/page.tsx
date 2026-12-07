@@ -63,15 +63,7 @@ export default function TopicDetailPage() {
       return;
     }
     startPosting(async () => {
-      // Get username from user metadata or email
-      const username = user.user_metadata?.display_name || user.email?.split('@')[0] || 'Usuário';
-
-      const result = await addCommentToTopic(
-        topicId,
-        user.id,
-        username,
-        newComment
-      );
+      const result = await addCommentToTopic(topicId, newComment);
 
       if (result.success) {
         setNewComment('');

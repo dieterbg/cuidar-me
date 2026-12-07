@@ -274,7 +274,7 @@ export default function PatientProfilePage() {
             .map((sv) => {
                 const videoData = allVideos.find((v) => v.id === sv.videoId);
                 if (!videoData) return null;
-                return { ...sv, ...videoData };
+                return { ...videoData, ...sv };
             })
             .filter((v): v is SentVideo & VideoType => v !== null)
             .sort((a, b) => new Date(b.sentAt as string).getTime() - new Date(a.sentAt as string).getTime());
@@ -283,7 +283,8 @@ export default function PatientProfilePage() {
 
     const handleUpdateFeedback = async (sentVideoId: string, feedback: 'liked' | 'disliked') => {
         try {
-            await updateSentVideoFeedback(patientId, sentVideoId, feedback);
+            const result = await updateSentVideoFeedback(patientId, sentVideoId, feedback);
+            if (!result.success) throw new Error(result.error);
             setSentVideos(current => current.map(sv => sv.id === sentVideoId ? { ...sv, feedback } : sv));
             toast({
                 title: "Feedback Registrado!",

@@ -219,7 +219,7 @@ export const RegisterForm: FC<RegisterFormProps> = ({ userType }) => {
 
       <Button
         type="submit"
-        className="w-full h-12 text-base rounded-xl bg-brand hover:bg-brand-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
+        className="w-full h-12 text-base rounded-xl bg-brand-action text-white hover:bg-brand-action-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
         disabled={isPending || !patientConsentsAccepted}
       >
         {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : 'Comecar Minha Jornada'}

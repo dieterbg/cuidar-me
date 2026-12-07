@@ -16,6 +16,8 @@ export default {
         brand: {
           DEFAULT: '#899d5e',
           hover: '#7a8c53',
+          action: '#4f612f',
+          'action-hover': '#3d4d23',
           light: '#F9FAF6',
           border: '#EBECE8',
           muted: '#FAFBF7',

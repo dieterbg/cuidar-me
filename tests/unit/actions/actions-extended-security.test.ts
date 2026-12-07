@@ -15,6 +15,7 @@ vi.mock('@/lib/supabase-server-utils', () => ({
 }));
 
 vi.mock('@/lib/authz', () => ({
+    AuthorizationError: class extends Error { constructor(message = 'Acesso negado') { super(message); } },
     STAFF_ROLES: ['admin', 'equipe_saude', 'assistente'],
     authErrorMessage: vi.fn((error: unknown) => error instanceof Error ? error.message : 'Erro inesperado'),
     getAuthenticatedUserAndRole: vi.fn().mockResolvedValue({ userId: 'user-1', role: 'paciente' }),
@@ -49,24 +50,24 @@ describe('actions-extended security guards', () => {
         mockContainer.serviceSupabase = serviceSb.mock;
     });
 
-    it('bloqueia criacao de topico em nome de outro usuario', async () => {
-        (getAuthenticatedUserAndRole as any).mockResolvedValueOnce({ userId: 'user-1', role: 'paciente' });
+    it('bloqueia criacao de topico por perfil pendente', async () => {
+        (getAuthenticatedUserAndRole as any).mockResolvedValueOnce({ userId: 'user-1', role: 'pendente' });
 
-        const result = await createCommunityTopic('other-user', 'ana', 'Titulo', 'Texto');
+        const result = await createCommunityTopic('Titulo', 'Texto');
 
         expect(result.success).toBe(false);
         expect(result.error).toBe('Acesso negado');
-        expect(mockContainer.supabase.from).not.toHaveBeenCalledWith('community_topics');
+        expect(mockContainer.serviceSupabase.from).not.toHaveBeenCalledWith('community_topics');
     });
 
-    it('bloqueia comentario em nome de outro usuario', async () => {
-        (getAuthenticatedUserAndRole as any).mockResolvedValueOnce({ userId: 'user-1', role: 'paciente' });
+    it('bloqueia comentario por perfil pendente', async () => {
+        (getAuthenticatedUserAndRole as any).mockResolvedValueOnce({ userId: 'user-1', role: 'pendente' });
 
-        const result = await addCommentToTopic('topic-1', 'other-user', 'ana', 'Comentario');
+        const result = await addCommentToTopic('topic-1', 'Comentario');
 
         expect(result.success).toBe(false);
         expect(result.error).toBe('Acesso negado');
-        expect(mockContainer.supabase.from).not.toHaveBeenCalledWith('community_comments');
+        expect(mockContainer.serviceSupabase.from).not.toHaveBeenCalledWith('community_comments');
     });
 
     it('bloqueia fixar topico quando usuario nao e staff', async () => {
@@ -90,11 +91,32 @@ describe('actions-extended security guards', () => {
     });
 
     it('rejeita campanha com mensagem muito longa antes de consultar pacientes', async () => {
-        const result = await sendCampaignMessage(['p1'], 'a'.repeat(1501));
+        const result = await sendCampaignMessage(['premium'], 'a'.repeat(1501));
 
-        expect(result.success).toBe(false);
-        expect(result.error).toBe('Mensagem invalida');
+        expect(result).toEqual({ success: false, error: 'Mensagem invalida' });
         expect(mockContainer.serviceSupabase.from).not.toHaveBeenCalled();
+    });
+
+
+    it('bloqueia campanha para equipe de saúde sem permissão no menu', async () => {
+        vi.mocked(requireStaff).mockResolvedValueOnce({ userId: 'staff', role: 'equipe_saude' });
+        const result = await sendCampaignMessage(['vip'], 'Campanha de teste');
+        expect(result).toEqual({ success: false, error: 'Acesso negado' });
+        expect(mockContainer.serviceSupabase.from).not.toHaveBeenCalled();
+    });
+
+    it('agenda só os pacientes elegíveis retornados e confirma o total gravado', async () => {
+        const service = createMockSupabase();
+        mockContainer.serviceSupabase = service.mock;
+        service.mockFrom('patients', { data: [{ id: 'p1', whatsapp_number: 'whatsapp:+5511999999999' }], error: null });
+        service.mockFrom('scheduled_messages', { data: [{ id: 'msg1' }], error: null });
+        const result = await sendCampaignMessage(['vip'], 'Campanha de teste');
+        const recipients = service.mock.from('patients');
+        expect(recipients.in).toHaveBeenCalledWith('plan', ['vip']);
+        expect(recipients.eq).toHaveBeenCalledWith('status', 'active');
+        expect(recipients.not).toHaveBeenCalledWith('whatsapp_consent_at', 'is', null);
+        expect(recipients.is).toHaveBeenCalledWith('whatsapp_opted_out_at', null);
+        expect(result).toEqual({ success: true, scheduled: 1 });
     });
 
     it('rejeita pontuacao manual fora da faixa antes de chamar rpc', async () => {

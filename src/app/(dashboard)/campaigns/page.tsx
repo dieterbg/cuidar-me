@@ -9,12 +9,11 @@ import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { useToast } from '@/hooks/use-toast';
 import { sendCampaignMessage } from '@/ai/actions-extended';
-import { getPatients } from '@/ai/actions/patients';
 import type { PatientPlan } from '@/lib/types';
 import { Loader2, Megaphone, Send } from 'lucide-react';
 
 const plans: { id: PatientPlan, label: string }[] = [
-    { id: 'freemium', label: 'Freemium' },
+    { id: 'freemium', label: 'Semente' },
     { id: 'premium', label: 'Premium' },
     { id: 'vip', label: 'VIP' },
 ];
@@ -45,43 +44,25 @@ export default function CampaignsPage() {
 
         startSending(async () => {
             try {
-                // Fetch all patients
-                const allPatients = await getPatients();
-
-                // Filter patients by selected plans
-                const targetPatients = allPatients.filter(p =>
-                    p.subscription && selectedPlans.includes(p.subscription.plan)
-                );
-
-                if (targetPatients.length === 0) {
-                    toast({
-                        variant: 'destructive',
-                        title: 'Nenhum paciente encontrado',
-                        description: 'Não há pacientes nos planos selecionados.',
-                    });
-                    return;
-                }
-
-                const patientIds = targetPatients.map(p => p.id);
-                const result = await sendCampaignMessage(patientIds, message);
+                const result = await sendCampaignMessage(selectedPlans, message);
 
                 if (result.success) {
                     toast({
-                        title: 'Campanha Enviada!',
-                        description: `${patientIds.length} mensagens foram agendadas com sucesso.`,
+                        title: 'Campanha agendada',
+                        description: `${result.scheduled} mensagens foram agendadas com sucesso.`,
                     });
                     setMessage('');
                 } else {
                     toast({
                         variant: 'destructive',
-                        title: 'Erro ao enviar campanha',
+                        title: 'Erro ao agendar campanha',
                         description: result.error || 'Ocorreu um erro inesperado.',
                     });
                 }
             } catch (error: any) {
                 toast({
                     variant: 'destructive',
-                    title: 'Erro ao enviar campanha',
+                    title: 'Erro ao agendar campanha',
                     description: error.message || 'Ocorreu um erro inesperado.',
                 });
             }
@@ -97,7 +78,7 @@ export default function CampaignsPage() {
                         Campanhas
                     </h1>
                     <p className="text-muted-foreground mt-2">
-                        Envie mensagens em massa via WhatsApp para pacientes de planos específicos.
+                        Agende mensagens de WhatsApp por plano para pacientes ativos que autorizam o contato.
                     </p>
                 </div>
 
@@ -105,7 +86,7 @@ export default function CampaignsPage() {
                     <CardHeader>
                         <CardTitle>Criar Nova Campanha</CardTitle>
                         <CardDescription>
-                            Escreva sua mensagem, selecione os planos de destino e clique em enviar.
+                            Escreva a mensagem e selecione os planos de destino.
                         </CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-6">
@@ -118,11 +99,12 @@ export default function CampaignsPage() {
                                 value={message}
                                 onChange={(e) => setMessage(e.target.value)}
                                 disabled={isSending}
+                                maxLength={1500}
                             />
                         </div>
                         <div className="space-y-2">
-                            <Label>Enviar para os planos:</Label>
-                            <div className="flex items-center space-x-4 pt-2">
+                            <Label>Planos de destino</Label>
+                            <div className="flex flex-wrap items-center gap-4 pt-2">
                                 {plans.map(plan => (
                                     <div key={plan.id} className="flex items-center space-x-2">
                                         <Checkbox
@@ -146,7 +128,7 @@ export default function CampaignsPage() {
                             ) : (
                                 <Send className="mr-2 h-4 w-4" />
                             )}
-                            {isSending ? 'Enviando...' : `Enviar para ${selectedPlans.length} plano(s)`}
+                            {isSending ? 'Agendando…' : 'Agendar campanha'}
                         </Button>
                     </CardFooter>
                 </Card>

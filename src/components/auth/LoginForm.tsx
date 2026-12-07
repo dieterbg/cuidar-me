@@ -9,6 +9,7 @@ import { useToast } from '@/hooks/use-toast';
 import { Loader2, Mail, Lock } from 'lucide-react';
 import { SocialAuthButton } from './SocialAuthButton';
 import { handleAuthError } from './auth-utils';
+import Link from 'next/link';
 
 const OAuthDivider = () => (
   <div className="relative my-4">
@@ -75,11 +76,14 @@ export const LoginForm: FC = () => {
       </div>
       <Button
         type="submit"
-        className="w-full h-12 text-base rounded-xl bg-brand hover:bg-brand-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
+        className="w-full h-12 text-base rounded-xl bg-brand-action text-white hover:bg-brand-action-hover shadow-lg shadow-brand/20 transition-all hover:-translate-y-0.5"
         disabled={isPending}
       >
         {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : 'Entrar na Plataforma'}
       </Button>
+      <Link className="inline-block text-sm font-medium text-brand-action underline underline-offset-4" href="/recuperar-senha">
+        Esqueci minha senha
+      </Link>
 
       <OAuthDivider />
 

@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo, useTransition } from 'react';
 import type { Patient, Video, PatientPlan } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
-import { addMessage } from '@/ai/actions/messages';
+import { useAuth } from '@/hooks/use-auth';
 import { addSentVideo, getVideos, addVideo, deleteVideo } from '@/ai/actions/videos';
 import { getPatients } from '@/ai/actions/patients';
 import { Button } from '@/components/ui/button';
@@ -40,7 +40,7 @@ import { Badge } from "@/components/ui/badge";
 import Image from 'next/image';
 
 const planOptions: { id: PatientPlan, label: string }[] = [
-    { id: 'freemium', label: 'Freemium' },
+    { id: 'freemium', label: 'Semente' },
     { id: 'premium', label: 'Premium' },
     { id: 'vip', label: 'VIP' },
 ];
@@ -53,6 +53,8 @@ const getYouTubeId = (url: string) => {
 };
 
 export default function EducationPage() {
+    const { profile } = useAuth();
+    const isAdmin = profile?.role === 'admin';
     const [selectedPatientId, setSelectedPatientId] = useState<string | undefined>();
     const [isSending, startSendingTransition] = useTransition();
     const { toast } = useToast();
@@ -138,26 +140,17 @@ export default function EducationPage() {
 
         startSendingTransition(async () => {
             try {
-                const portalUrl = typeof window !== 'undefined' ? `${window.location.origin}/portal/education` : '/portal/education';
-                const messageText = `Olá, ${selectedPatient.name}! Temos um novo vídeo educativo para você: "${video.title}".\n\nAssista agora em nosso portal: ${portalUrl}`;
-
-                await addMessage(selectedPatient.id, {
-                    sender: 'me',
-                    text: messageText,
-                });
-
-                await addSentVideo(selectedPatient.id, video.id);
-
-                toast({
-                    title: "Vídeo Enviado!",
-                    description: `O vídeo "${video.title}" foi enviado para ${selectedPatient.name}.`,
-                });
-
-            } catch (error) {
+                const result = await addSentVideo(selectedPatient.id, video.id);
+                if (!result.success) {
+                    toast({ variant: 'destructive', title: 'Erro ao recomendar vídeo', description: result.error });
+                    return;
+                }
+                toast({ title: 'Recomendação registrada', description: 'O histórico do paciente foi atualizado.' });
+            } catch {
                 toast({
                     variant: "destructive",
-                    title: "Erro ao enviar vídeo",
-                    description: "Não foi possível registrar o envio do vídeo.",
+                    title: "Erro ao recomendar vídeo",
+                    description: "Não foi possível confirmar o registro.",
                 });
             }
         });
@@ -232,7 +225,6 @@ export default function EducationPage() {
             <VideoPlayer
                 video={videoToPreview}
                 onBack={() => setVideoToPreview(null)}
-                showFeedback={false}
             />
         )
     }
@@ -251,10 +243,10 @@ export default function EducationPage() {
                                 Gestão de Educação
                             </h1>
                             <p className="text-muted-foreground mt-2 max-w-xl">
-                                Gerencie o catálogo de vídeos e envie conteúdo educativo para seus pacientes.
+                                Gerencie o catálogo e registre recomendações de vídeos para seus pacientes.
                             </p>
                         </div>
-                        <Dialog open={isVideoDialogOpen} onOpenChange={setIsVideoDialogOpen}>
+                        {isAdmin && <Dialog open={isVideoDialogOpen} onOpenChange={setIsVideoDialogOpen}>
                             <DialogTrigger asChild>
                                 <Button className="shadow-lg shadow-primary/20">
                                     <PlusCircle className="mr-2 h-4 w-4" />
@@ -325,16 +317,16 @@ export default function EducationPage() {
                                     </DialogFooter>
                                 </form>
                             </DialogContent>
-                        </Dialog>
+                        </Dialog>}
                     </div>
 
                     {/* Patient Selection & Filters */}
                     <div className="flex flex-col md:flex-row gap-6 items-start md:items-end justify-between bg-card/50 p-4 rounded-xl border border-border/50">
                         <div className="w-full md:w-1/3 space-y-2">
-                            <Label htmlFor="patient-select">Enviar para Paciente</Label>
+                            <Label htmlFor="patient-select">Paciente para recomendar</Label>
                             <Select onValueChange={setSelectedPatientId} value={selectedPatientId}>
                                 <SelectTrigger id="patient-select" className="bg-background">
-                                    <SelectValue placeholder="Selecione para habilitar envio..." />
+                                    <SelectValue placeholder="Selecione um paciente" />
                                 </SelectTrigger>
                                 <SelectContent>
                                     {patients.map((patient) => (
@@ -418,14 +410,14 @@ export default function EducationPage() {
                                             </p>
 
                                             <div className="flex items-center justify-between gap-2 pt-2 border-t border-border/50">
-                                                <Button
+                                                {isAdmin && <Button
                                                     variant="ghost"
                                                     size="sm"
                                                     className="text-destructive hover:text-destructive hover:bg-destructive/10 h-8 px-2"
                                                     onClick={() => setVideoToDelete(video)}
                                                 >
                                                     <Trash2 className="w-4 h-4" />
-                                                </Button>
+                                                </Button>}
 
                                                 <Button
                                                     size="sm"
@@ -434,7 +426,7 @@ export default function EducationPage() {
                                                     onClick={() => handleSendVideo(video.id)}
                                                 >
                                                     {isSending ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
-                                                    {selectedPatient ? (isAvailableForPatient ? 'Enviar' : 'Plano Incompatível') : 'Selecione Paciente'}
+                                                    {selectedPatient ? (isAvailableForPatient ? 'Recomendar' : 'Plano incompatível') : 'Selecione Paciente'}
                                                 </Button>
                                             </div>
                                         </CardContent>

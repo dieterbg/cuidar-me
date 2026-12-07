@@ -76,7 +76,7 @@ export default function CommunityPage() {
 
   const handlePin = (topic: CommunityTopic) => {
     startTransition(async () => {
-      const result = await togglePinStatus(topic.id, topic.isPinned);
+      const result = await togglePinStatus(topic.id, !topic.isPinned);
       if (result.success) {
         toast({ title: `Tópico ${topic.isPinned ? 'desafixado' : 'fixado'} com sucesso` });
         fetchTopics(); // Refresh

@@ -1,277 +1,177 @@
 'use server';
-console.log('[DEBUG] actions-extended.ts loaded');
 
 import { createClient } from '@/lib/supabase-server';
 import { createServiceRoleClient } from '@/lib/supabase-server-utils';
-import type { CommunityTopic, CommunityComment, ScheduledMessage, UserProfile } from '@/lib/types';
+import type { CommunityTopic, CommunityComment, ScheduledMessage, UserProfile, PatientPlan } from '@/lib/types';
 import {
+    AuthorizationError,
     authErrorMessage,
     getAuthenticatedUserAndRole,
     requireAdmin,
-    requirePatientOwnerOrStaff,
-    requireStaff,
-    STAFF_ROLES
+    requireStaff
 } from '@/lib/authz';
 
 // =====================================================
 // COMMUNITY ACTIONS
 // =====================================================
 
-export async function getCommunityTopics(): Promise<CommunityTopic[]> {
-    const supabase = createClient();
+type TopicRow = {
+    id: string;
+    author_id: string;
+    author_username: string;
+    title: string;
+    text: string;
+    is_pinned: boolean;
+    comment_count: number;
+    created_at: string;
+    last_activity_at: string;
+};
 
-    const { data, error } = await supabase
-        .from('community_topics')
+type CommentRow = {
+    id: string;
+    topic_id: string;
+    author_id: string | null;
+    author_profile_id: string | null;
+    author_username: string;
+    text: string;
+    created_at: string;
+};
+
+function mapTopic(row: TopicRow): CommunityTopic {
+    return {
+        id: row.id,
+        topicId: row.id,
+        authorId: row.author_id,
+        authorUsername: row.author_username,
+        title: row.title,
+        text: row.text,
+        isPinned: row.is_pinned,
+        commentCount: row.comment_count,
+        timestamp: row.created_at,
+        lastActivityTimestamp: row.last_activity_at || row.created_at,
+        reactions: [],
+        comments: [],
+    };
+}
+
+function mapComment(row: CommentRow): CommunityComment {
+    return {
+        id: row.id,
+        commentId: row.id,
+        topicId: row.topic_id,
+        authorId: row.author_id ?? row.author_profile_id ?? '',
+        authorUsername: row.author_username,
+        text: row.text,
+        timestamp: row.created_at,
+        reactions: [],
+    };
+}
+
+async function requireCommunityModerator() {
+    const staff = await requireStaff();
+    if (staff.role !== 'admin' && staff.role !== 'equipe_saude') {
+        throw new AuthorizationError();
+    }
+    return staff;
+}
+
+async function getCommunityAuthor() {
+    const auth = await getAuthenticatedUserAndRole();
+    if (auth.role === 'admin' || auth.role === 'equipe_saude') {
+        return { author_id: null, author_profile_id: auth.userId, author_username: 'Equipe Cuidar.me' };
+    }
+    if (auth.role !== 'paciente') throw new AuthorizationError();
+
+    const { data: patient, error } = await createClient().from('patients')
+        .select('id,community_username')
+        .eq('user_id', auth.userId)
+        .eq('status', 'active')
+        .not('height_cm', 'is', null)
+        .maybeSingle();
+    if (error || !patient) throw new AuthorizationError('Complete seu perfil ativo para participar da comunidade.');
+    const alias = patient.community_username?.trim() || 'Paciente ' + patient.id.slice(0, 8);
+    return { author_id: patient.id, author_profile_id: null, author_username: alias };
+}
+
+export async function getCommunityTopics(): Promise<CommunityTopic[]> {
+    const { data, error } = await createClient().from('community_topics')
         .select('*')
         .order('is_pinned', { ascending: false })
         .order('last_activity_at', { ascending: false });
-
-    if (error) {
-        console.error('Error fetching community topics:', error);
-        return [];
-    }
-
-    if (!data) return [];
-
-    // Transformar snake_case para camelCase
-    return data.map(topic => ({
-        id: topic.id,
-        topicId: topic.id, // Mesmo que id
-        authorId: topic.author_id,
-        authorUsername: topic.author_username,
-        title: topic.title,
-        text: topic.text,
-        isPinned: topic.is_pinned,
-        commentCount: topic.comment_count,
-        timestamp: topic.created_at,
-        lastActivityTimestamp: topic.last_activity_at || topic.created_at,
-        reactions: [], // TODO: buscar reações se necessário
-        comments: [], // Não buscar comentários aqui, apenas na página de detalhes
-    }));
+    if (error) throw new Error('Não foi possível carregar os tópicos.');
+    return (data || []).map(mapTopic);
 }
 
 export async function getTopicDetails(topicId: string): Promise<{ topic: CommunityTopic; comments: CommunityComment[] } | null> {
     const supabase = createClient();
+    const { data: topic, error } = await supabase.from('community_topics')
+        .select('*').eq('id', topicId).maybeSingle();
+    if (error) throw new Error('Não foi possível consultar o tópico.');
+    if (!topic) return null;
 
-    const { data: topic, error: topicError } = await supabase
-        .from('community_topics')
-        .select('*')
-        .eq('id', topicId)
-        .single();
-
-    if (topicError || !topic) {
-        console.error('Error fetching topic:', topicError);
-        return null;
-    }
-
-    const { data: comments, error: commentsError } = await supabase
-        .from('community_comments')
-        .select('*')
-        .eq('topic_id', topicId)
-        .order('created_at', { ascending: true });
-
-    if (commentsError) {
-        console.error('Error fetching comments:', commentsError);
-        return { topic, comments: [] };
-    }
-
-    return { topic, comments: comments || [] };
+    const { data: comments, error: commentsError } = await supabase.from('community_comments')
+        .select('*').eq('topic_id', topicId).order('created_at', { ascending: true }).order('id', { ascending: true });
+    if (commentsError) throw new Error('Não foi possível carregar os comentários.');
+    return { topic: mapTopic(topic), comments: (comments || []).map(mapComment) };
 }
 
-export async function createCommunityTopic(
-    authorId: string,
-    authorUsername: string,
-    title: string,
-    text: string
-): Promise<{ success: boolean; topicId?: string; error?: string }> {
+export async function createCommunityTopic(title: string, text: string): Promise<{ success: boolean; topicId?: string; error?: string }> {
+    if (typeof title !== 'string' || typeof text !== 'string' || !title.trim() || !text.trim()) {
+        return { success: false, error: 'Título e texto são obrigatórios.' };
+    }
+    if (title.trim().length > 180 || text.trim().length > 4000) {
+        return { success: false, error: 'Conteúdo muito longo.' };
+    }
     try {
-        const auth = await getAuthenticatedUserAndRole();
-        if (authorId !== auth.userId) {
-            return { success: false, error: 'Acesso negado' };
-        }
+        const author = await getCommunityAuthor();
+        if (!author.author_id) return { success: false, error: 'Acesso negado' };
+        const { data, error } = await createServiceRoleClient().from('community_topics').insert({
+            author_id: author.author_id, author_username: author.author_username, title: title.trim(), text: text.trim(),
+        }).select('id').single();
+        if (error || !data) return { success: false, error: 'Não foi possível publicar o tópico.' };
+        return { success: true, topicId: data.id };
     } catch (error) {
         return { success: false, error: authErrorMessage(error) };
     }
-
-    if (!title.trim() || !text.trim()) {
-        return { success: false, error: 'Titulo e texto sao obrigatorios' };
-    }
-
-    if (title.length > 180 || text.length > 4000) {
-        return { success: false, error: 'Conteudo muito longo' };
-    }
-
-    const supabase = createClient();
-
-    const { data, error } = await supabase
-        .from('community_topics')
-        .insert({
-            author_id: authorId,
-            author_username: authorUsername,
-            title,
-            text,
-        })
-        .select()
-        .single();
-
-    if (error) {
-        console.error('Error creating topic:', error);
-        return { success: false, error: error.message };
-    }
-
-    return { success: true, topicId: data.id };
 }
 
-export async function addCommentToTopic(
-    topicId: string,
-    authorId: string,
-    authorUsername: string,
-    text: string
-): Promise<{ success: boolean; error?: string }> {
+export async function addCommentToTopic(topicId: string, text: string): Promise<{ success: boolean; error?: string }> {
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 4000) {
+        return { success: false, error: 'Escreva um comentário de até 4.000 caracteres.' };
+    }
     try {
-        const auth = await getAuthenticatedUserAndRole();
-        if (authorId !== auth.userId) {
-            return { success: false, error: 'Acesso negado' };
-        }
+        const author = await getCommunityAuthor();
+        const { error } = await createServiceRoleClient().from('community_comments')
+            .insert({ ...author, topic_id: topicId, text: text.trim() });
+        if (error) return { success: false, error: 'Não foi possível publicar o comentário.' };
+        return { success: true };
     } catch (error) {
         return { success: false, error: authErrorMessage(error) };
     }
-
-    if (!text.trim()) {
-        return { success: false, error: 'Comentario vazio' };
-    }
-
-    if (text.length > 4000) {
-        return { success: false, error: 'Comentario muito longo' };
-    }
-
-    const supabase = createClient();
-
-    const { error } = await supabase
-        .from('community_comments')
-        .insert({
-            topic_id: topicId,
-            author_id: authorId,
-            author_username: authorUsername,
-            text,
-        });
-
-    if (error) {
-        console.error('Error adding comment:', error);
-        return { success: false, error: error.message };
-    }
-
-    return { success: true };
 }
 
 export async function togglePinStatus(topicId: string, isPinned: boolean): Promise<{ success: boolean; error?: string }> {
     try {
-        await requireStaff();
+        await requireCommunityModerator();
+        const { data, error } = await createServiceRoleClient().from('community_topics')
+            .update({ is_pinned: isPinned }).eq('id', topicId).select('id').maybeSingle();
+        if (error || !data) return { success: false, error: 'Não foi possível alterar a fixação.' };
+        return { success: true };
     } catch (error) {
         return { success: false, error: authErrorMessage(error) };
     }
-
-    const supabase = createServiceRoleClient();
-
-    const { error } = await supabase
-        .from('community_topics')
-        .update({ is_pinned: isPinned })
-        .eq('id', topicId);
-
-    if (error) {
-        console.error('Error toggling pin status:', error);
-        return { success: false, error: error.message };
-    }
-
-    return { success: true };
 }
 
 export async function deleteTopic(topicId: string): Promise<{ success: boolean; error?: string }> {
     try {
-        await requireStaff();
+        await requireCommunityModerator();
+        const { data, error } = await createServiceRoleClient().from('community_topics')
+            .delete().eq('id', topicId).select('id').maybeSingle();
+        if (error || !data) return { success: false, error: 'Não foi possível remover o tópico.' };
+        return { success: true };
     } catch (error) {
         return { success: false, error: authErrorMessage(error) };
     }
-
-    const supabase = createServiceRoleClient();
-
-    const { error } = await supabase
-        .from('community_topics')
-        .delete()
-        .eq('id', topicId);
-
-    if (error) {
-        console.error('Error deleting topic:', error);
-        return { success: false, error: error.message };
-    }
-
-    return { success: true };
-}
-
-export async function ensureCommunityUsername(patientId: string): Promise<{ success: boolean; username?: string; error?: string }> {
-    try {
-        const auth = await getAuthenticatedUserAndRole();
-        const isStaff = !!auth.role && STAFF_ROLES.includes(auth.role as any);
-
-        if (!isStaff && patientId !== auth.userId) {
-            await requirePatientOwnerOrStaff(patientId);
-        }
-    } catch (error) {
-        return { success: false, error: authErrorMessage(error) };
-    }
-
-    const supabase = createClient();
-
-    // Verificar se já tem username
-    const { data: patient } = await supabase
-        .from('patients')
-        .select('community_username, full_name')
-        .eq('id', patientId)
-        .single();
-
-    if (!patient) {
-        return { success: false, error: 'Patient not found' };
-    }
-
-    if (patient.community_username) {
-        return { success: true, username: patient.community_username };
-    }
-
-    // Gerar username único
-    const baseName = ((patient.full_name || 'usuario').split(' ')[0] || 'usuario')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase()
-        .replace(/[^a-z0-9_]/g, '')
-        .slice(0, 24) || 'usuario';
-    let username = baseName;
-    let counter = 1;
-
-    while (true) {
-        const { data: existing } = await supabase
-            .from('patients')
-            .select('id')
-            .eq('community_username', username)
-            .single();
-
-        if (!existing) break;
-
-        username = `${baseName}${counter}`;
-        counter++;
-    }
-
-    // Atualizar paciente com username
-    const { error } = await supabase
-        .from('patients')
-        .update({ community_username: username })
-        .eq('id', patientId);
-
-    if (error) {
-        console.error('Error setting community username:', error);
-        return { success: false, error: error.message };
-    }
-
-    return { success: true, username };
 }
 
 // =====================================================
@@ -307,58 +207,45 @@ export async function getScheduledMessages(): Promise<ScheduledMessage[]> {
 
 
 export async function sendCampaignMessage(
-    patientIds: string[],
+    plans: PatientPlan[],
     message: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: true; scheduled: number } | { success: false; error: string }> {
     try {
-        await requireStaff();
+        const { role } = await requireStaff();
+        if (role !== 'admin' && role !== 'assistente') throw new AuthorizationError();
     } catch (error) {
         return { success: false, error: authErrorMessage(error) };
     }
 
-    const uniquePatientIds = Array.from(new Set(patientIds.filter(Boolean)));
-    const trimmedMessage = message.trim();
-
-    if (uniquePatientIds.length === 0 || uniquePatientIds.length > 500) {
-        return { success: false, error: 'Quantidade de pacientes invalida' };
-    }
-
-    if (!trimmedMessage || trimmedMessage.length > 1500) {
-        return { success: false, error: 'Mensagem invalida' };
+    const text = typeof message === 'string' ? message.trim() : '';
+    if (!text || text.length > 1500) return { success: false, error: 'Mensagem invalida' };
+    if (!Array.isArray(plans) || !plans.length || !plans.every(plan => ['freemium', 'premium', 'vip'].includes(plan))) {
+        return { success: false, error: 'Selecione planos válidos.' };
     }
 
     const supabase = createServiceRoleClient();
+    const { data: recipients, error: fetchError } = await supabase.from('patients')
+        .select('id,whatsapp_number').in('plan', Array.from(new Set(plans)))
+        .eq('status', 'active').not('whatsapp_consent_at', 'is', null)
+        .is('whatsapp_opted_out_at', null).not('whatsapp_number', 'is', null)
+        .neq('whatsapp_number', '').limit(501);
 
-    // Buscar pacientes
-    const { data: patients, error: fetchError } = await supabase
-        .from('patients')
-        .select('id, whatsapp_number')
-        .in('id', uniquePatientIds);
+    if (fetchError || !recipients) return { success: false, error: 'Não foi possível consultar os destinatários.' };
+    if (!recipients.length) return { success: false, error: 'Nenhum paciente ativo com consentimento nos planos selecionados.' };
+    if (recipients.length > 500) return { success: false, error: 'O limite é de 500 destinatários por campanha.' };
 
-    if (fetchError || !patients) {
-        return { success: false, error: 'Failed to fetch patients' };
-    }
-
-    // Agendar mensagens
-    const scheduledMessages = (patients as any[]).map((p: any) => ({
-        patient_id: p.id,
-        patient_whatsapp_number: p.whatsapp_number,
-        message_content: trimmedMessage,
-        send_at: new Date().toISOString(),
+    const sendAt = new Date().toISOString();
+    const { data: saved, error } = await supabase.from('scheduled_messages').insert(recipients.map((patient: { id: string; whatsapp_number: string }) => ({
+        patient_id: patient.id,
+        patient_whatsapp_number: patient.whatsapp_number,
+        message_content: text,
+        send_at: sendAt,
         source: 'manual' as const,
         status: 'pending' as const,
-    }));
+    }))).select('id');
 
-    const { error } = await supabase
-        .from('scheduled_messages')
-        .insert(scheduledMessages);
-
-    if (error) {
-        console.error('Error scheduling campaign messages:', error);
-        return { success: false, error: error.message };
-    }
-
-    return { success: true };
+    if (error || !saved?.length) return { success: false, error: 'Não foi possível confirmar o agendamento.' };
+    return { success: true, scheduled: saved.length };
 }
 
 // =====================================================
