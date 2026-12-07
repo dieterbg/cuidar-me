@@ -12,6 +12,13 @@ A versão em produção na Vercel ainda usa o processamento anterior. Os modos `
 - Para a validação hospedada, configurar a branch com um Supabase separado, dados sintéticos, URL própria e credenciais de teste do Twilio. Começar com a fila pausada e os agendamentos de produção fora da homologação.
 - Em produção, a versão `20261110110000` já foi aplicada. O lote seguinte deve usar a lista explícita dos arquivos da release e manter a ordem crescente entre os pendentes. A troca precisa ser coordenada com o código novo, pois os gatilhos de pontuação mudam as permissões usadas pelo código antigo.
 
+### Homologação local em 07/12/2026
+
+- Cadastro com consentimento, acesso ao portal Semente, bloqueio da área administrativa, boas-vindas únicas, confirmação de entrega simulada, alerta prioritário e pedido de saída passaram com dados sintéticos.
+- Convites Premium e Concierge passaram no primeiro acesso com o plano gravado no banco. A pesagem semanal foi registrada pelo webhook, e o check-in humano Concierge manteve uma única tarefa por semana com responsável, prazo e conclusão.
+- A migração `20261207124200_patient_checkin_context` provisiona os campos de contexto de check-in em bancos novos e preserva os campos existentes. Ela foi validada no banco local e está pendente em produção.
+- O teste usou Supabase local com uma configuração de Auth exclusiva deste ambiente e um simulador do Twilio. A validação hospedada e o retorno do provedor real continuam pendentes.
+
 ## O Que Cada Resposta Significa
 
 | Endpoint | Uso | Resultado |

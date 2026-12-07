@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { createClient } from '@/lib/supabase-client';
+import { transformPatientFromSupabase } from '@/lib/supabase-transforms';
 import type { Patient } from '@/lib/types';
 import { createPatientRecord } from '@/ai/actions/patients';
 import { useToast } from '@/hooks/use-toast';
@@ -35,6 +36,17 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { getLevelName } from '@/lib/level-system';
 import { SementeWhatsAppPreference } from '@/components/semente-whatsapp-preference';
 import { WhatsAppWelcomeStatus } from '@/components/whatsapp-welcome-status';
+
+async function loadPortalPatient(userId: string) {
+  const { data, error } = await createClient()
+    .from('patients')
+    .select('*')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data ? transformPatientFromSupabase(data) : null;
+}
 
 export default function PortalLayout({ children }: { children: React.ReactNode }) {
   const { user, profile, signOut, loading: authLoading } = useAuth();
@@ -123,39 +135,14 @@ export default function PortalLayout({ children }: { children: React.ReactNode }
 
       // Buscar paciente inicial
       const fetchPatient = async () => {
-        const { data, error } = await supabase
-          .from('patients')
-          .select('*')
-          .eq('user_id', user.id)
-          .single();
-
-        if (error) {
+        try {
+          setPatient(await loadPortalPatient(user.id));
+        } catch (error) {
           console.error("Error fetching patient:", error);
           setPatient(null);
-        } else if (data) {
-          // Mapeamento manual dos campos do banco para o tipo Patient
-          const mappedPatient: any = {
-            ...data,
-            height: data.height_cm,
-            initialWeight: data.initial_weight_kg,
-            birthDate: data.birth_date,
-            // Garante que subscription exista para evitar erro
-            subscription: {
-              plan: data.plan || 'freemium',
-              priority: data.priority || 1
-            },
-            gamification: {
-              totalPoints: data.total_points || 0,
-              level: data.level || 1, // Garantir que seja número
-              badges: data.badges || [],
-              weeklyProgress: { weekStartDate: new Date(), perspectives: {} as any }
-            }
-          };
-          setPatient(mappedPatient as Patient);
-        } else {
-          setPatient(null);
+        } finally {
+          setIsStatusLoading(false);
         }
-        setIsStatusLoading(false);
       };
 
       fetchPatient();
@@ -188,6 +175,24 @@ export default function PortalLayout({ children }: { children: React.ReactNode }
     }
   }, [user]);
 
+  async function activatePatient(name: string, phone: string) {
+    if (!user) throw new Error('Sessão indisponível. Entre novamente para continuar.');
+
+    const result = await createPatientRecord({
+      userId: user.id,
+      email: user.email || '',
+      fullName: name,
+      whatsappNumber: phone,
+      ...getConsentFields(),
+    });
+    if (!result.success) throw new Error(result.error || 'Erro ao criar registro de paciente.');
+
+    const savedPatient = await loadPortalPatient(user.id);
+    if (!savedPatient) throw new Error('Não foi possível atualizar seu cadastro no portal.');
+    setPatient(savedPatient);
+    return savedPatient;
+  }
+
   // Criação automática quando perfil já tem nome + telefone do cadastro
   const autoCreatePatient = async (name: string, rawPhone: string) => {
     if (!user) return;
@@ -202,32 +207,7 @@ export default function PortalLayout({ children }: { children: React.ReactNode }
 
     setIsCreatingPatient(true);
     try {
-      const invitePreApproved = user.user_metadata?.invite_pre_approved === true;
-      const invitePlan = user.user_metadata?.invite_plan || 'freemium';
-      const patientPlan = invitePreApproved ? invitePlan : 'freemium';
-      const patientStatus = (patientPlan === 'freemium' || invitePreApproved) ? 'active' : 'pending';
-
-      const result = await createPatientRecord({
-        userId: user.id,
-        email: user.email || '',
-        fullName: name,
-        whatsappNumber: rawPhone,
-        status: patientStatus,
-        ...getConsentFields(),
-      });
-
-      if (!result.success) throw new Error(result.error || 'Erro ao criar registro');
-
-      setPatient({
-        id: result.patientId || 'temp-id',
-        userId: user.id,
-        email: user.email || '',
-        fullName: name,
-        phone: rawPhone,
-        status: patientStatus,
-        gamification: { level: 1, totalPoints: 0, badges: [], weeklyProgress: { weekStartDate: new Date(), perspectives: {} as any } },
-        subscription: { plan: patientPlan, priority: 1 }
-      } as any);
+      await activatePatient(name, rawPhone);
     } catch (error: any) {
       console.error('[autoCreatePatient]', error);
       // Fallback: exibe form manual com os dados que temos
@@ -262,51 +242,12 @@ export default function PortalLayout({ children }: { children: React.ReactNode }
     setIsCreatingPatient(true);
 
     try {
-      // Verificar se há convite pré-aprovado na metadata do usuário
-      const invitePreApproved = user.user_metadata?.invite_pre_approved === true;
-      const invitePlan = user.user_metadata?.invite_plan || 'freemium';
-      const patientPlan = invitePreApproved ? invitePlan : 'freemium';
-      // Freemium = ativa direto (só vê conteúdo/comunidade, sem risco clínico)
-      // Premium/VIP com convite = ativa direto (médico já decidiu na consulta)
-      // Premium/VIP sem convite = não deveria acontecer (default é freemium)
-      const patientStatus = (patientPlan === 'freemium' || invitePreApproved) ? 'active' : 'pending';
-
-      const result = await createPatientRecord({
-        userId: user.id,
-        email: user.email || '',
-        fullName: activationName,
-        whatsappNumber: activationPhone,
-        status: patientStatus,
-        ...getConsentFields(),
-      });
-
-      if (!result.success) {
-        throw new Error(result.error || 'Erro ao criar registro de paciente');
-      }
-
-      // Update local state to reflect the new patient immediately
-      setPatient({
-        id: result.patientId || 'temp-id',
-        userId: user.id,
-        email: user.email || '',
-        fullName: activationName,
-        phone: activationPhone,
-        status: patientStatus,
-        gamification: {
-          level: 1,
-          totalPoints: 0,
-          badges: [],
-          weeklyProgress: { weekStartDate: new Date(), perspectives: {} as any }
-        },
-        subscription: { plan: patientPlan, priority: 1 }
-      } as any);
-
-      if (invitePreApproved) {
-        toast({ title: "Conta Ativada!", description: "Convite aceito — seu protocolo será iniciado em breve!" });
+      const savedPatient = await activatePatient(activationName, activationPhone);
+      if (savedPatient.status === 'active') {
+        toast({ title: "Conta ativada", description: "Você já pode acessar o portal." });
       } else {
-        toast({ title: "Conta Criada!", description: "A clínica liberará seu acesso em breve." });
+        toast({ title: "Conta criada", description: "A clínica liberará seu acesso em breve." });
       }
-      // router.push('/portal/welcome'); // No need to push if we update state, layout will render children
     } catch (error: any) {
       toast({ variant: "destructive", title: "Erro", description: error.message });
     } finally {
