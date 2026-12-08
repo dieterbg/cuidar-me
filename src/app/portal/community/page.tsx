@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useTransition } from 'react';
+import Link from 'next/link';
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -249,6 +250,8 @@ export default function CommunityPage() {
             {filteredTopics.length > 0 ? (
               filteredTopics.map((topic) => {
                 const category = getCategoryFromTopic(topic.title);
+                const title = getCleanTitle(topic.title);
+                const topicHref = `/portal/community/${topic.id}`;
                 const pillarColor = gamificationPillars.find(p => p.id === category)?.color || 'bg-secondary/10 text-secondary-foreground';
 
                 return (
@@ -279,7 +282,9 @@ export default function CommunityPage() {
                         </div>
                       </div>
                       <CardTitle className="text-base leading-tight group-hover:text-primary transition-colors">
-                        {getCleanTitle(topic.title)}
+                        <Link href={topicHref} className="hover:underline focus-visible:underline">
+                          {title}
+                        </Link>
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="flex-1 pb-3">
@@ -292,9 +297,11 @@ export default function CommunityPage() {
                         <Heart className="w-3.5 h-3.5 mr-1.5" />
                         {topic.reactions?.length || 0}
                       </Button>
-                      <Button variant="ghost" size="sm" className="h-8 px-2 text-xs hover:text-blue-500 hover:bg-blue-50">
-                        <MessageSquare className="w-3.5 h-3.5 mr-1.5" />
-                        {topic.commentCount || 0}
+                      <Button asChild variant="ghost" size="sm" className="h-8 px-2 text-xs hover:text-blue-500 hover:bg-blue-50">
+                        <Link href={topicHref} aria-label={`Abrir comentários de ${title}`}>
+                          <MessageSquare className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+                          {topic.commentCount || 0}
+                        </Link>
                       </Button>
                       <Button variant="ghost" size="sm" className="h-8 px-2 text-xs">
                         <Share2 className="w-3.5 h-3.5" />
