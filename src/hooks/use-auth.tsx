@@ -50,11 +50,47 @@ export interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType>({} as AuthContextType);
 
+const patientInviteLifetime = 48 * 60 * 60 * 1000;
+
+function patientInviteKey(email: string) {
+  return `pendingPatientInvite:${email.trim().toLowerCase()}`;
+}
+
+async function consumePendingPatientInvite(email: string) {
+  try {
+    const key = patientInviteKey(email);
+    const saved = localStorage.getItem(key);
+    if (!saved) return;
+
+    const { token, expiresAt } = JSON.parse(saved) as { token?: string; expiresAt?: number };
+    if (!token || !expiresAt || expiresAt <= Date.now()) {
+      localStorage.removeItem(key);
+      return;
+    }
+
+    const response = await fetch('/api/onboarding/consume-invite', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    if ((response.ok || response.status === 400) && localStorage.getItem(key) === saved) {
+      localStorage.removeItem(key);
+      if (sessionStorage.getItem('pendingInvite') === token) sessionStorage.removeItem('pendingInvite');
+    }
+    if (!response.ok) {
+      loggers.auth.warn('Patient invite could not be accepted', { status: response.status });
+    }
+  } catch {
+    loggers.auth.warn('Patient invite redemption interrupted');
+  }
+}
+
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [session, setSession] = useState<Session | null>();
   const [loadedProfile, setLoadedProfile] = useState<{ userId: string; profile: UserProfile | null } | null>(null);
   const user = session?.user ?? null;
   const userId = user?.id;
+  const userEmail = user?.email;
   const accessToken = session?.access_token;
   const profile = userId === loadedProfile?.userId ? loadedProfile?.profile ?? null : null;
   const loading = session === undefined || (!!userId && userId !== loadedProfile?.userId);
@@ -128,6 +164,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         if (error) {
           loggers.auth.error('Error fetching profile', error, { userId: id });
         } else if (data) {
+          if (data.role === 'paciente' && userEmail) await consumePendingPatientInvite(userEmail);
           nextProfile = {
             id: data.id,
             email: data.email,
@@ -150,7 +187,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     void loadProfile(userId);
     return () => { active = false; };
-  }, [userId, accessToken]);
+  }, [userId, userEmail, accessToken]);
 
   const signIn = async (email: string, password: string) => {
     const { error } = await supabase.auth.signInWithPassword({
@@ -176,6 +213,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     password: string,
     metadata: SignUpMetadata
   ) => {
+    const pendingInvite = metadata.role === 'paciente' ? sessionStorage.getItem('pendingInvite') : null;
+    const inviteKey = patientInviteKey(email);
+    const pendingInviteRecord = pendingInvite
+      ? JSON.stringify({ token: pendingInvite, expiresAt: Date.now() + patientInviteLifetime })
+      : null;
+    if (pendingInviteRecord) localStorage.setItem(inviteKey, pendingInviteRecord);
+
     const consentAt = (
       metadata.privacyConsentAccepted &&
       metadata.whatsappConsentAccepted &&
@@ -187,6 +231,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       email,
       password,
       options: {
+        emailRedirectTo: `${window.location.origin}/dashboard`,
         data: {
           displayName: metadata.displayName || '',
           role: metadata.role,
@@ -200,10 +245,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       }
     });
 
-    if (authError) throw authError;
-    if (!authData.user) throw new Error('Failed to create user');
+    if (authError || !authData.user) {
+      if (pendingInviteRecord && localStorage.getItem(inviteKey) === pendingInviteRecord) {
+        localStorage.removeItem(inviteKey);
+      }
+      throw authError ?? new Error('Failed to create user');
+    }
+    if (pendingInvite && sessionStorage.getItem('pendingInvite') === pendingInvite) {
+      sessionStorage.removeItem('pendingInvite');
+    }
 
-    if (consentAt) {
+    if (consentAt && authData.session) {
       const { error: consentError } = await supabase
         .from('profiles')
         .update({
@@ -219,29 +271,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         loggers.auth.warn('Consent profile update failed', {
           error: consentError.message,
         });
-      }
-    }
-
-    // 2. Consume Invite if present
-    const pendingInvite = typeof window !== 'undefined' ? sessionStorage.getItem('pendingInvite') : null;
-    if (pendingInvite && authData.user) {
-      loggers.auth.info('Found pending invite, consuming...');
-      try {
-        const response = await fetch('/api/onboarding/consume-invite', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          // userId NÃO é enviado — o servidor deriva da sessão autenticada (anti-IDOR)
-          body: JSON.stringify({ token: pendingInvite })
-        });
-        
-        if (response.ok) {
-          loggers.auth.info('Invite consumed successfully');
-          sessionStorage.removeItem('pendingInvite');
-        } else {
-          loggers.auth.error('Failed to consume invite', new Error('Response not OK'));
-        }
-      } catch (err) {
-        loggers.auth.error('Error consuming invite', err);
       }
     }
 
